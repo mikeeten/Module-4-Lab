@@ -8,5 +8,12 @@ public DbSet<Course> Courses => Set<Course>();
 public DbSet<Enrollment> Enrollments => Set<Enrollment>();
 public DbSet<Certificate> Certificates => Set<Certificate>();
 public DbSet<Assessment> Assessments => Set<Assessment>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        // Apply all configurations automatically
+        modelBuilder.ApplyConfigurationsFromAssembly(typeof(TmsDbContext).Assembly);
+    }
+
 }
 
