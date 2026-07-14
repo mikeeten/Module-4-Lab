@@ -1,23 +1,27 @@
-### Exercise 3: GroupBy, Aggregates, and Pagination
+### Exercise 4: IEntityTypeConfiguration for Each Entity
 
-**Context:** The dashboard must show paged roster data and summary tiles. The database should do the math.
+**Context:** `OnModelCreating` should stay short. Each entity gets its own configuration class.
 
 > [!NOTE]
-> **Tasks**
+> **Steps**
 > 
-> 1. Implement a paged list of students: page size 20, page number as a parameter, stable sort by name (always `OrderBy` before `Skip`/`Take`).
-> 2. Implement a summary query: top 5 courses by enrollment count with course title and count (same idea as quiz-style reporting).
+> 1. Create `StudentConfiguration`, `CourseConfiguration`, and `EnrollmentConfiguration` implementing `IEntityTypeConfiguration<T>`.
+> 2. Move key lengths, required fields, and relationship setup from attributes (if any) into Fluent API as your team prefers.
+> 3. Ensure `TmsDbContext` uses:
+>    ```csharp
+>    modelBuilder.ApplyConfigurationsFromAssembly(typeof(TmsDbContext).Assembly);
+>    ```
+> 4. Add a migration that reflects your refinements (for example `dotnet ef migrations add RefineTmsModel`) and inspect before database update.
 > 
-> **Implementation Steps:**
-> * // TODO 1: Pagination `OrderBy`, `Skip((page - 1) * pageSize)`, `Take(pageSize)`, `ToListAsync` with `CancellationToken`.
-> * // TODO 2: Top 5 courses by enrollment `GroupBy`, order by count, `Take(5)`.
+> **Implementation Checklist:**
+> * // TODO: In `EnrollmentConfiguration`, configure FKs and required properties.
+> * // Example shape (adjust names to your model):
+> * // `builder.HasOne(e => e.Student).WithMany(s => s.Enrollments).HasForeignKey(e => e.StudentId);`
+> * // `builder.HasOne(e => e.Course).WithMany(c => c.Enrollments).HasForeignKey(e => e.CourseId);`
 > 
-> *Checkpoint:* SQL log shows `LIMIT` / `OFFSET` and `GROUP BY` where appropriate.
+> *Checkpoint:* Three configuration classes, no giant `OnModelCreating` method.
 
 #### Troubleshooting:
-* **Client evaluation warning (“could not be translated”):** Your `GroupBy` projection uses a method EF cannot translate to SQL. Simplify the lambda to use only property access and aggregates (`Count()`, `Average()`) inside `Select`.
-* **Pagination returns wrong rows:** You must `OrderBy` before `Skip`/`Take`. Without a stable sort, PostgreSQL may return rows in any order between pages.
-* **Empty results:** Confirm you seeded enough enrollment rows in Exercise 2. Run the following verification query in pgAdmin to check your table state:
-  ```sql
-  SELECT COUNT(*) FROM "Enrollments";
-  ```
+* **“The entity type requires a primary key”:** Your configuration is missing `builder.HasKey(e => e.Id)` or EF cannot infer the key by convention. Name the property `Id` or `EnrollmentId`, or configure it explicitly.
+* **Migration shows unexpected table drops:** You renamed a `DbSet` property or an entity class. EF interprets this as “drop old table, create new one.” Rename in a separate migration with `migrationBuilder.RenameTable()` instead.
+* **ApplyConfigurationsFromAssembly finds nothing:** The configuration classes must be public and in the same assembly as `TmsDbContext`. Check the assembly reference.
