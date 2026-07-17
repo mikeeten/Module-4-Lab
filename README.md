@@ -1,27 +1,21 @@
-### Exercise 4: IEntityTypeConfiguration for Each Entity
+### Exercise 5: Model the TMS Graph
 
-**Context:** `OnModelCreating` should stay short. Each entity gets its own configuration class.
+**Context:** A student enrolls in many courses; a course has many students; enrollment stores grade and dates.
 
 > [!NOTE]
-> **Steps**
+> **Tasks**
 > 
-> 1. Create `StudentConfiguration`, `CourseConfiguration`, and `EnrollmentConfiguration` implementing `IEntityTypeConfiguration<T>`.
-> 2. Move key lengths, required fields, and relationship setup from attributes (if any) into Fluent API as your team prefers.
-> 3. Ensure `TmsDbContext` uses:
->    ```csharp
->    modelBuilder.ApplyConfigurationsFromAssembly(typeof(TmsDbContext).Assembly);
->    ```
-> 4. Add a migration that reflects your refinements (for example `dotnet ef migrations add RefineTmsModel`) and inspect before database update.
+> 1. Ensure one-to-many from `Course` to `Enrollment` and from `Student` to `Enrollment`.
+> 2. Decide delete behavior (for example `Restrict` on course delete when enrollments exist) and document why in a one-sentence comment.
+> 3. Add or adjust navigation properties so `Include` can load related data in Session 3.
 > 
-> **Implementation Checklist:**
-> * // TODO: In `EnrollmentConfiguration`, configure FKs and required properties.
-> * // Example shape (adjust names to your model):
-> * // `builder.HasOne(e => e.Student).WithMany(s => s.Enrollments).HasForeignKey(e => e.StudentId);`
-> * // `builder.HasOne(e => e.Course).WithMany(c => c.Enrollments).HasForeignKey(e => e.CourseId);`
+> **Implementation Steps:**
+> * // TODO: Choose OnDelete behavior and express it in Fluent API.
+> * // `builder.HasMany(...).WithOne(...).OnDelete(DeleteBehavior.Restrict);`
 > 
-> *Checkpoint:* Three configuration classes, no giant `OnModelCreating` method.
+> *Checkpoint:* Model builds; migration would create correct FK constraints (you will generate it in Session 3, Exercise 6).
 
 #### Troubleshooting:
-* **“The entity type requires a primary key”:** Your configuration is missing `builder.HasKey(e => e.Id)` or EF cannot infer the key by convention. Name the property `Id` or `EnrollmentId`, or configure it explicitly.
-* **Migration shows unexpected table drops:** You renamed a `DbSet` property or an entity class. EF interprets this as “drop old table, create new one.” Rename in a separate migration with `migrationBuilder.RenameTable()` instead.
-* **ApplyConfigurationsFromAssembly finds nothing:** The configuration classes must be public and in the same assembly as `TmsDbContext`. Check the assembly reference.
+* **Cascade cycle detected:** PostgreSQL rejects multiple cascade paths to the same table. Use `DeleteBehavior.Restrict` on at least one side and handle deletion in your application code.
+* **Navigation property is always null:** You declared the property but forgot `Include()` when querying. Without eager loading, navigation properties remain null by default (EF Core does not use lazy loading unless explicitly configured).
+
