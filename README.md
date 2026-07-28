@@ -1,21 +1,19 @@
-### Exercise 5: Model the TMS Graph
+### Exercise 6: Two Migrations, Inspected
 
-**Context:** A student enrolls in many courses; a course has many students; enrollment stores grade and dates.
+**Context:** Schema changes are code. You review them like any other pull request.
 
 > [!NOTE]
 > **Tasks**
 > 
-> 1. Ensure one-to-many from `Course` to `Enrollment` and from `Student` to `Enrollment`.
-> 2. Decide delete behavior (for example `Restrict` on course delete when enrollments exist) and document why in a one-sentence comment.
-> 3. Add or adjust navigation properties so `Include` can load related data in Session 3.
+> 1. Create a first migration if Exercise 1 did not already cover the full graph; otherwise add a second migration for a deliberate change (for example add `Year` or `IsArchived` on `Enrollment`, or a `RowVersion` on `Student` for Exercise 8).
+> 2. Record in your notes: what `Up()` does in plain language.
+> 3. Practice rollback to the previous migration on a throwaway database only:
+>    ```bash
+>    dotnet ef database update PreviousMigrationName --project ... --startup-project ...
+>    ```
 > 
-> **Implementation Steps:**
-> * // TODO: Choose OnDelete behavior and express it in Fluent API.
-> * // `builder.HasMany(...).WithOne(...).OnDelete(DeleteBehavior.Restrict);`
-> 
-> *Checkpoint:* Model builds; migration would create correct FK constraints (you will generate it in Session 3, Exercise 6).
+> *Checkpoint:* At least two migration files in the project; you can explain `Down()` for the latest one.
 
 #### Troubleshooting:
-* **Cascade cycle detected:** PostgreSQL rejects multiple cascade paths to the same table. Use `DeleteBehavior.Restrict` on at least one side and handle deletion in your application code.
-* **Navigation property is always null:** You declared the property but forgot `Include()` when querying. Without eager loading, navigation properties remain null by default (EF Core does not use lazy loading unless explicitly configured).
-
+* **Model snapshot conflicts:** One person adds a migration at a time; merge carefully.
+* **Production:** Never run unchecked migrations; this lab stays on local or shared dev databases.
