@@ -1,52 +1,31 @@
-### Exercise 8: Shadow Property Audit Stamp and Concurrency Token
+### Exercise 9: Bulk Archive and Soft-Delete Filter
 
-**Context:** Scholarship adjustments need a `LastUpdated` audit column without cluttering every DTO. Concurrent edits should not silently overwrite each other.
-
-> [!NOTE]
-> **Shadow Property (Audit Setup)**
-> 
-> Configure the shadow property inside `StudentConfiguration` (or `OnModelCreating`):
-> ```csharp
-> builder.Property<DateTime>("LastUpdated");
-> ```
-> * // TODO: Set default SQL or update logic e.g. set shadow property before `SaveChanges` in your service layer:
-> * // `db.Entry(student).Property("LastUpdated").CurrentValue = DateTime.UtcNow;`
-> 
-> **Migration Commands:**
-> Run a migration adding the column:
-> ```bash
-> dotnet ef migrations add AddStudentLastUpdated --project path\(\to\infra-project.csproj --startup-project path\to\api-project.csproj > dotnet ef database update --project path\to\infra-project.csproj --startup-project path\to\api-\)project.csproj
-> ```
-
-* **Verify the column exists in pgAdmin 4:**
-  1. Open pgAdmin $\rightarrow$ expand your server $\rightarrow$ Databases $\rightarrow$ TmsDb $\rightarrow$ Schemas $\rightarrow$ public $\rightarrow$ Tables $\rightarrow$ Students $\rightarrow$ Columns.
-  2. You should see a `LastUpdated` column with type `timestamp without time zone`.
-  3. Alternative: run this SQL in pgAdmin’s Query Tool:
-     ```sql
-     SELECT column_name, data_type 
-     FROM information_schema.columns 
-     WHERE table_name = 'Students' AND column_name = 'LastUpdated';
-     ```
-  * **Expected Output:** One row showing `LastUpdated | timestamp without time zone`.
+**Context:** Old enrollments must be archived in bulk. Soft-deleted students should disappear from normal queries but remain recoverable for admins.
 
 > [!NOTE]
-> **Concurrency Control**
+> **Tasks**
 > 
-> Add a `uint Version` on `Student` and configure it in the Fluent API:
-> ```csharp
-> builder.Property(s => s.Version).IsRowVersion();
-> ```
-> Run your database migrations to apply this token.
+> 1. Add `HasQueryFilter` on `Student` for `!IsDeleted` (if not already). Show normal query vs `IgnoreQueryFilters()` for an “admin restore” scenario.
+> 2. Use `ExecuteUpdateAsync` to set `IsArchived = true` for enrollments older than a cutoff without loading all rows.
 > 
-> **Testing Concurrency Steps:**
-> 1. Open two browser tabs (or two terminal windows) pointing at the same student record.
-> 2. In Tab A, load the student. In Tab B, load the same student.
-> 3. In Tab A, update the name and save.
-> 4. In Tab B, update the GPA and save.
+> **Implementation Steps:**
+> * // TODO: `ExecuteUpdateAsync` with `SetProperty` match your property names (Year, EnrolledAt, etc.)
+> * // `await db.Enrollments`
+> * // `.Where(/* your predicate */)`
+> * // `.ExecuteUpdateAsync(s => s.SetProperty(e => e.IsArchived, true), cancellationToken);`
 > 
-> *Expected Behavior:* Tab B’s save throws a `DbUpdateConcurrencyException` because the row version changed when Tab A saved.
+> **What You Should See:**
+> * **SQL Log Output:** Shows a single `UPDATE "Enrollments" SET "IsArchived" = true WHERE ...` statement, not one `UPDATE` per row.
+> * **Verify in pgAdmin:** Run the following validation snippet to check your table state:
+>   ```sql
+>   SELECT COUNT(*) FROM "Enrollments" WHERE "IsArchived" = true;
+>   ```
+>   *Expected Behavior:* The return count should match the number of enrollments older than your cutoff date.
+> 
+> *Checkpoint:* SQL log shows a single `UPDATE` (or provider-equivalent), not thousands of individual updates.
 
 #### Troubleshooting:
-* **No `DbUpdateConcurrencyException`:** The `Version` property is not configured as a concurrency token. Confirm `IsRowVersion()` is in your Fluent API config and that the migration successfully added the column.
-* **Column type mismatch:** PostgreSQL uses `xmin` as a system column for row versioning. The Npgsql provider maps `IsRowVersion()` to `xmin` automatically—you do not need to create a separate column. Check the Npgsql concurrency documentation if your provider version differs.
-* **Shadow property `LastUpdated` not appearing:** The migration was not applied to the engine. Run `dotnet ef database update` and check your pgAdmin tables again.
+* **`ExecuteUpdateAsync` not found:** This requires EF Core 7+. Confirm your `Microsoft.EntityFrameworkCore` package version is 10.x (it should be if you followed M4 setup).
+* **`IsArchived` column does not exist:** Add an `IsArchived` property to your `Enrollment` entity, run a migration, and apply it before using `ExecuteUpdateAsync`.
+* **Query filter hides archived rows:** If you added `HasQueryFilter(e => !e.IsArchived)`, normal queries will exclude archived enrollments. Use `IgnoreQueryFilters()` in an admin endpoint to see them.
+* **`IsDeleted` soft-delete filter not working:** Confirm the filter is applied in `StudentConfiguration` and that you are **NOT** calling `IgnoreQueryFilters()` in your normal queries.
