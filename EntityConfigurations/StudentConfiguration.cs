@@ -30,5 +30,7 @@ public class StudentConfiguration : IEntityTypeConfiguration<Student>
         // Concurrency token (row version)
         builder.Property(s => s.Version)
             .IsRowVersion();
+            
+        builder.HasQueryFilter(s => !s.IsDeleted);
     }
 }
