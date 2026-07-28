@@ -1,60 +1,52 @@
-### Exercise 7: Many Round-Trips vs Shaped Query
+### Exercise 8: Shadow Property Audit Stamp and Concurrency Token
 
-**Context:** The N+1 pattern means one query loads parents and then extra queries load related data per parent. With lazy-loading proxies enabled, touching `student.Enrollments` inside a loop can do that automatically. With default EF Core, you still get N+1 if you write a query inside the loop so the database still pays the same price.
-
-> [!NOTE]
-> **Part A: Intentional N+1 (For Learning)**
-> 
-> ```csharp
-> var students = await db.Students.AsNoTracking().ToListAsync(cancellationToken);
-> foreach (var s in students)
-> {
->     // TODO: Query enrollment count for this student inside the loop (use StudentId).
->     // This should produce 1 + N SQL statements. Count them in the log.
->     var count = await db.Enrollments
->         .AsNoTracking()
->         .CountAsync(e => e.StudentId == s.Id, cancellationToken);
->         
->     Console.WriteLine(\$"{s.Name}: {count} enrollments");
-> }
-> ```
+**Context:** Scholarship adjustments need a `LastUpdated` audit column without cluttering every DTO. Concurrent edits should not silently overwrite each other.
 
 > [!NOTE]
-> **Part B: Fix with Shaping**
+> **Shadow Property (Audit Setup)**
 > 
-> Rewrite the query so the database does the counting in a single round trip. Use a projection that asks SQL to join students and count their enrollments:
-> 
+> Configure the shadow property inside `StudentConfiguration` (or `OnModelCreating`):
 > ```csharp
-> // Fix: Single query with projection
-> var report = await db.Students
->     .AsNoTracking()
->     .Select(s => new
->     {
->         s.Name,
->         EnrollmentCount = s.Enrollments.Count
->     })
->     .ToListAsync(cancellationToken);
->     
-> foreach (var r in report)
->     Console.WriteLine(\$"{r.Name}: {r.EnrollmentCount} enrollments");
+> builder.Property<DateTime>("LastUpdated");
 > ```
+> * // TODO: Set default SQL or update logic e.g. set shadow property before `SaveChanges` in your service layer:
+> * // `db.Entry(student).Property("LastUpdated").CurrentValue = DateTime.UtcNow;`
 > 
-> **Why this works:** EF translates `s.Enrollments.Count` into a SQL subquery (`SELECT COUNT(*) FROM "Enrollments" WHERE ...`), so the entire result comes back in one SQL statement instead of 1 + N.
+> **Migration Commands:**
+> Run a migration adding the column:
+> ```bash
+> dotnet ef migrations add AddStudentLastUpdated --project path\(\to\infra-project.csproj --startup-project path\to\api-project.csproj > dotnet ef database update --project path\to\infra-project.csproj --startup-project path\to\api-\)project.csproj
+> ```
+
+* **Verify the column exists in pgAdmin 4:**
+  1. Open pgAdmin $\rightarrow$ expand your server $\rightarrow$ Databases $\rightarrow$ TmsDb $\rightarrow$ Schemas $\rightarrow$ public $\rightarrow$ Tables $\rightarrow$ Students $\rightarrow$ Columns.
+  2. You should see a `LastUpdated` column with type `timestamp without time zone`.
+  3. Alternative: run this SQL in pgAdmin’s Query Tool:
+     ```sql
+     SELECT column_name, data_type 
+     FROM information_schema.columns 
+     WHERE table_name = 'Students' AND column_name = 'LastUpdated';
+     ```
+  * **Expected Output:** One row showing `LastUpdated | timestamp without time zone`.
+
+> [!NOTE]
+> **Concurrency Control**
 > 
-> **Alternative approach using Include** (loads full enrollment objects—heavier but sometimes useful):
+> Add a `uint Version` on `Student` and configure it in the Fluent API:
 > ```csharp
-> var students = await db.Students
->     .AsNoTracking()
->     .Include(s => s.Enrollments)
->     .ToListAsync(cancellationToken);
->     
-> foreach (var s in students)
->     Console.WriteLine(\$"{s.Name}: {s.Enrollments.Count} enrollments");
+> builder.Property(s => s.Version).IsRowVersion();
 > ```
+> Run your database migrations to apply this token.
 > 
-> *Checkpoint:* SQL log shows one query (or one query + one subquery), not 1 + N separate queries. Write one sentence in your notes explaining what changed.
+> **Testing Concurrency Steps:**
+> 1. Open two browser tabs (or two terminal windows) pointing at the same student record.
+> 2. In Tab A, load the student. In Tab B, load the same student.
+> 3. In Tab A, update the name and save.
+> 4. In Tab B, update the GPA and save.
+> 
+> *Expected Behavior:* Tab B’s save throws a `DbUpdateConcurrencyException` because the row version changed when Tab A saved.
 
 #### Troubleshooting:
-* **Still seeing N+1 queries:** You are still calling `CountAsync` inside the loop. The projection must happen inside `Select` so EF can translate it to SQL.
-* **Include does not load enrollments:** The navigation property `Enrollments` must be declared as `public ICollection<Enrollment> Enrollments { get; set; }` on the `Student` entity and configured in Fluent API.
-* **“Client evaluation” warning on .Count:** You may have a method call EF cannot translate. Use the property `.Count` on the navigation collection (not `Count()` with a predicate EF cannot handle).
+* **No `DbUpdateConcurrencyException`:** The `Version` property is not configured as a concurrency token. Confirm `IsRowVersion()` is in your Fluent API config and that the migration successfully added the column.
+* **Column type mismatch:** PostgreSQL uses `xmin` as a system column for row versioning. The Npgsql provider maps `IsRowVersion()` to `xmin` automatically—you do not need to create a separate column. Check the Npgsql concurrency documentation if your provider version differs.
+* **Shadow property `LastUpdated` not appearing:** The migration was not applied to the engine. Run `dotnet ef database update` and check your pgAdmin tables again.
