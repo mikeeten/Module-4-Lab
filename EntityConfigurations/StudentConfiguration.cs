@@ -22,6 +22,13 @@ public class StudentConfiguration : IEntityTypeConfiguration<Student>
             .HasMaxLength(100);
 
         builder.Property(s => s.GPA)
-            .HasColumnType("decimal(3,2)");
+            .HasColumnType("numeric(3,2)");
+
+        // Shadow property for audit stamp
+        builder.Property<DateTime>("LastUpdated");
+
+        // Concurrency token (row version)
+        builder.Property(s => s.Version)
+            .IsRowVersion();
     }
 }
