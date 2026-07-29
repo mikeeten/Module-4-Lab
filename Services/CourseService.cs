@@ -1,28 +1,40 @@
 using Microsoft.EntityFrameworkCore;
 using TmsApi.Data;
+using TmsApi.Dtos;
 using TmsApi.Entities;
 
 namespace TmsApi.Services;
 
 public class CourseService(TmsDbContext context, ILogger<CourseService> logger) : ICourseService
 {
-    public async Task<Course?> GetByIdAsync(int id, CancellationToken ct)
-    {
-        // ✅ Reason: AsNoTracking → read-only query, avoids EF change tracking overhead.
-        return await context.Courses
-            .AsNoTracking()
-            .FirstOrDefaultAsync(c => c.Id == id, ct);
-    }
+    public Task<CourseResponseDto?> GetByIdAsync(int id, CancellationToken ct) =>
+        context.Courses
+            .AsNoTracking() // ✅ Reason: Read-only query, saves CPU/memory.
+            .Where(c => c.Id == id)
+            .Select(c => new CourseResponseDto(
+                c.Id,
+                c.Code,
+                c.Title,
+                c.MaxCapacity,
+                c.Enrollments.Count // ✅ Reason: EF translates to SQL COUNT(*), no navigation leak.
+            ))
+            .FirstOrDefaultAsync(ct);
 
-    public async Task<Course> CreateAsync(Course course, CancellationToken ct)
+    public async Task<CourseResponseDto> CreateAsync(CreateCourseRequest request, CancellationToken ct)
     {
-        // ✅ Reason: Adds new course to DbSet, persists with SaveChangesAsync.
+        var course = new Course
+        {
+            Code = request.Code,
+            Title = request.Title,
+            MaxCapacity = request.MaxCapacity
+        };
+
         context.Courses.Add(course);
         await context.SaveChangesAsync(ct);
 
-        // ✅ Reason: Logging at service boundary → audit trail for course creation.
-        logger.LogInformation("Course {Code} created with Id {Id}", course.Code, course.Id);
+        logger.LogInformation("Created course {CourseId} ({Code})", course.Id, course.Code);
 
-        return course;
+        // ✅ Reason: Re-query with projection → ensures consistent DTO shape.
+        return (await GetByIdAsync(course.Id, ct))!;
     }
 }
