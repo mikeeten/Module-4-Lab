@@ -9,15 +9,10 @@ public class CourseService(TmsDbContext context, ILogger<CourseService> logger) 
 {
     public Task<CourseResponseDto?> GetByIdAsync(int id, CancellationToken ct) =>
         context.Courses
-            .AsNoTracking() // ✅ Reason: Read-only query, saves CPU/memory.
+            .AsNoTracking()
             .Where(c => c.Id == id)
             .Select(c => new CourseResponseDto(
-                c.Id,
-                c.Code,
-                c.Title,
-                c.MaxCapacity,
-                c.Enrollments.Count // ✅ Reason: EF translates to SQL COUNT(*), no navigation leak.
-            ))
+                c.Id, c.Code, c.Title, c.MaxCapacity, c.Enrollments.Count))
             .FirstOrDefaultAsync(ct);
 
     public async Task<CourseResponseDto> CreateAsync(CreateCourseRequest request, CancellationToken ct)
@@ -34,7 +29,10 @@ public class CourseService(TmsDbContext context, ILogger<CourseService> logger) 
 
         logger.LogInformation("Created course {CourseId} ({Code})", course.Id, course.Code);
 
-        // ✅ Reason: Re-query with projection → ensures consistent DTO shape.
         return (await GetByIdAsync(course.Id, ct))!;
     }
+
+    public Task<bool> CodeExistsAsync(string code, CancellationToken ct) =>
+        context.Courses.AsNoTracking().AnyAsync(c => c.Code == code, ct);
+    // ✅ Reason: Efficient SELECT EXISTS query → stops at first match.
 }
