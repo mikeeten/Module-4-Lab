@@ -1,14 +1,12 @@
-using TmsApi.Entities;
+using TmsApi.Dtos;
 
 namespace TmsApi.Services;
 
 public interface ICourseService
 {
-    Task<Course?> GetByIdAsync(int id, CancellationToken ct);
-    // ✅ Reason: Abstract contract for fetching a single course.
-    // Keeps controllers thin and testable by isolating persistence logic.
+    Task<CourseResponseDto?> GetByIdAsync(int id, CancellationToken ct);
+    // ✅ Reason: Returns DTO → no EF entity leaks.
 
-    Task<Course> CreateAsync(Course course, CancellationToken ct);
-    // ✅ Reason: Abstract contract for creating a course.
-    // Allows business rules and logging to live in the service layer.
+    Task<CourseResponseDto> CreateAsync(CreateCourseRequest request, CancellationToken ct);
+    // ✅ Reason: Accepts DTO → enforces validation and prevents entity binding issues.
 }
