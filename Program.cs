@@ -27,8 +27,8 @@ builder.Services.AddOptions<PaymentOptions>()
     .ValidateOnStart();
 
 builder.Services.AddScoped<ICourseService, CourseService>();
-// builder.Services.AddSingleton<EnrollmentWorker>();
-// builder.Services.AddScoped<IEnrollmentService, EnrollmentService>();
+builder.Services.AddScoped<IEnrollmentService, EnrollmentService>();
+
 
 builder.Services.AddControllers();
 
@@ -112,10 +112,10 @@ app.MapGet("/api/assessments/results", () => Results.Ok(new
     letterGrade = "A"
 })).RequireAuthorization(); 
 
-app.MapGet("/api/error", () =>
-{
-    throw new TmsDatabaseException("Simulated database failure for ProblemDetails testing");
-});
+// app.MapGet("/api/error", () =>
+// {
+//     throw new TmsDatabaseException("Simulated database failure for ProblemDetails testing");
+// });
 
 app.Run();
 
