@@ -1,512 +1,207 @@
-### Exercise 2: CQRS, MediatR Pipelines, Result<T,E>, and IExceptionHandler
+### Exercise 3: HybridCache with Observable Stampede Protection (LO 7.2)
 
-**Context:** The controller layer is the external application contract. Embedding business logic inside controllers tightly couples contract modifications to internal code updates, risking breaking changes. Command Query Responsibility Segregation (CQRS) addresses this by keeping the contract layer thin (`HTTP in`, `HTTP out`) and shifting validation, operations, and rule logic into highly testable, independent handler components.
-
-#### Before You Code (Prerequisites)
-Install the required application layers and packages within your application library project block:
-```bash
-dotnet add TmsApi.Application package MediatR
-dotnet add TmsApi.Application package FluentValidation
-dotnet add TmsApi.Application package FluentValidation.DependencyInjectionExtensions
-```
-
-#### Core Architectural Prerequisites
-* **Endpoint Rationalization:** Disable, comment out, or remove any legacy nested enrollment endpoints (such as `POST /api/courses/{courseId}/enrollments`) from previous configurations. This ensures only a single write path handles enrollments, avoiding route collisions and contract ambiguity.
-* **Service Implementations:** Ensure your `ICourseService` and `IEnrollmentService` feature the required underlying Entity Framework capabilities (`GetByCodeAsync`, `ExistsAsync`, `AddAsync`, and `GetByStudentIdAsync`) and are registered as `AddScoped` inside `Program.cs`. Ensure database queries properly pull related tables via `.Include()` for accurate capacity and schedule evaluation checks.
+**Context:** High-throughput read endpoints (such as "Popular Courses") suffer from resource degradation when hundreds of concurrent requests trigger identical database queries simultaneously. To mitigate cache stampedes and ensure optimal application performance, you will implement the new .NET `HybridCache` architecture. This pattern guarantees atomic refetching (cache locks), tag-based invalidation, and explicit telemetry to verify your caching layer operations transparently in production.
 
 > [!NOTE]
-> **Step 1: Define a Typed Result<T,E> and a Domain Error Value Type**
+> **Step 1: Register HybridCache Services**
 > 
-> Returning arbitrary combinations of `bool`, `int?`, and `string?` from domain boundaries forces developers to handle multiple optional fields without compiler enforcement. High-integrity CQRS patterns leverage a typed `Result<T,E>` coupled with explicit error value objects.
+> Open `TmsApi.Api/Program.cs`. Add the unified caching framework and establish default time-to-live (TTL) thresholds for both L1 (local in-memory memory blocks) and L2 (distributed layers):
 > 
-> **Domain Error Variant Contract (`Common/EnrollmentError.cs`):**
 > ```csharp
-> namespace TmsApi.Application.Common;
-> 
-> public sealed record EnrollmentError(string Code, string Message)
+> builder.Services.AddHybridCache(options =>
 > {
->     public static EnrollmentError CourseNotFound(string code) =>
->         new("course_not_found", \$"Course '{code}' was not found.");
-> 
->     public static EnrollmentError CourseFull(string title, int capacity) =>
->         new("course_full", \$"Course '{title}' is full (capacity {capacity}).");
-> 
->     public static EnrollmentError AlreadyEnrolled(int studentId, string code) =>
->         new("already_enrolled", \$"Student {studentId} is already enrolled in {code}.");
-> }
-> ```
-> *Design Note: Each error includes a machine-readable `Code` for front-end conditional loops and a human-readable `Message`. Clients evaluate the stable string token code instead of parsing string text.*
-> 
-> **Allocation-Free Result Wrapper Structure (`Common/Result.cs`):**
-> ```csharp
-> using System;
-> 
-> namespace TmsApi.Application.Common;
-> 
-> public readonly record struct Result<TValue, TError>
-> {
->     private readonly TValue? _value;
->     private readonly TError? _error;
-> 
->     public bool IsSuccess { get; }
-> 
->     private Result(TValue value) { _value = value; _error = default; IsSuccess = true; }
->     private Result(TError error) { _value = default; _error = error; IsSuccess = false; }
-> 
->     public static Result<TValue, TError> Success(TValue value) => new(value);
->     public static Result<TValue, TError> Failure(TError error) => new(error);
-> 
->     public TValue Value => IsSuccess
->         ? _value!
->         : throw new InvalidOperationException("Result is failure; call Match instead of Value.");
-> 
->     public TError Error => !IsSuccess
->         ? _error!
->         : throw new InvalidOperationException("Result is success; call Match instead of Error.");
-> 
->     public TOut Match<TOut>(Func<TValue, TOut> onSuccess, Func<TError, TOut> onFailure) =>
->         IsSuccess ? onSuccess(_value!) : onFailure(_error!);
-> }
-> ```
-> *Architectural Decision:*
-> * **Exceptions vs. Results:** Exceptions are reserved for unexpected runtime anomalies (e.g., connection drops, null reference errors). Predictable domain rule violations use a typed `Result<T,E>` to prevent performance degradation and keep diagnostic traces clean.
-> * **Why Record Struct?** Using a `readonly record struct` keeps the type on the stack, preventing heap allocations per call while providing value equality natively for simpler test assertions.
-
-> [!NOTE]
-> **Step 2: Define the Command Using Result Contracts**
-> 
-> Create `TmsApi.Application/Enrollments/Commands/EnrollStudentCommand.cs` to capture the intent and parameters of the enrollment operation:
-> 
-> ```csharp
-> using MediatR;
-> using TmsApi.Application.Common;
-> 
-> namespace TmsApi.Application.Enrollments.Commands;
-> 
-> public record EnrollStudentCommand(int StudentId, string CourseCode) 
->     : IRequest<Result<EnrollmentCreated, EnrollmentError>>;
-> 
-> public record EnrollmentCreated(int EnrollmentId, int StudentId, string CourseCode);
-> ```
-> *Design Note: The command implements `IRequest<Result<T,E>>`, providing a strongly typed contract for MediatR to resolve and execute the appropriate handler.*
-
-> [!NOTE]
-> **Step 3: Create the MediatR Command Handler**
-> 
-> Create `TmsApi.Application/Enrollments/Commands/EnrollStudentHandler.cs`. The handler keeps execution short, linear, and completely predictable by leveraging early returns with typed `Result.Failure(...)` factories for domain states rather than throwing exceptions:
-> 
-> ```csharp
-> using MediatR;
-> using TmsApi.Application.Common;
-> using TmsApi.Application.Interfaces;
-> using TmsApi.Domain.Entities;
-> 
-> namespace TmsApi.Application.Enrollments.Commands;
-> 
-> public class EnrollStudentHandler(
->     IEnrollmentService enrollmentService,
->     ICourseService courseService)
->     : IRequestHandler<EnrollStudentCommand, Result<EnrollmentCreated, EnrollmentError>>
-> {
->     public async Task<Result<EnrollmentCreated, EnrollmentError>> Handle(
->         EnrollStudentCommand command, CancellationToken ct)
+>     options.DefaultEntryOptions = new HybridCacheEntryOptions
 >     {
->         var course = await courseService.GetByCodeAsync(command.CourseCode, ct);
->         if (course is null)
->             return Result<EnrollmentCreated, EnrollmentError>.Failure(EnrollmentError.CourseNotFound(command.CourseCode));
-> 
->         if (course.Enrollments.Count >= course.MaxCapacity)
->             return Result<EnrollmentCreated, EnrollmentError>.Failure(EnrollmentError.CourseFull(course.Title, course.MaxCapacity));
-> 
->         if (await enrollmentService.ExistsAsync(command.StudentId, command.CourseCode, ct))
->             return Result<EnrollmentCreated, EnrollmentError>.Failure(EnrollmentError.AlreadyEnrolled(command.StudentId, command.CourseCode));
-> 
->         var enrollment = new Enrollment
->         {
->             StudentId = command.StudentId,
->             CourseId = course.Id,
->             EnrolledAt = DateTime.UtcNow
->         };
-> 
->         await enrollmentService.AddAsync(enrollment, ct);
->         
->         return Result<EnrollmentCreated, EnrollmentError>.Success(
->             new EnrollmentCreated(enrollment.Id, enrollment.StudentId, course.Code));
->     }
-> }
+>         Expiration = TimeSpan.FromMinutes(10),
+>         LocalCacheExpiration = TimeSpan.FromMinutes(2)
+>     };
+> });
 > ```
+> *Production Topology Architecture:* During local laboratory evaluation, the system falls back onto an in-memory L2 simulator. When moving toward multi-node production clusters, configure a Redis-backed token cache directly *before* initializing the handler wrapper:
+> ```csharp
+> // Production-Only Topology: Leave commented out during development
+> // builder.Services.AddStackExchangeRedisCache(options =>
+> // {
+> //     options.Configuration = builder.Configuration.GetConnectionString("Redis");
+> //     options.InstanceName = "tms:";
+> // });
+> // builder.Services.AddHybridCache();
+> ```
+> *Note on Keyspace Stuttering:* Always include a trailing separator tag (`"tms:"`) inside your production instance configurations. This separates multiple services sharing a Redis instance (e.g., `tms:course:CSE-101` vs `billing:course:CSE-101`), allowing infrastructure administrators to evaluate cluster health safely via command-line tools.
 
 > [!NOTE]
-> **Step 4: Create a Query Layer (Queries Read, Commands Write)**
+> **Step 2: Pick an Evolution-Safe Cache Key Strategy**
 > 
-> The Query side of CQRS targets read operations. Queries do not feature business constraint validations (such as "course full") and safely project data structures directly into raw data transfer objects (DTOs).
+> Modifying serialization DTO schemas without flushing matching keys causes serialization crashes when server nodes attempt to parse outdated cached payloads. Preempt this failure mode by appending schema versioning tags to your string keys.
 > 
-> **Query Definition and DTO Schema (`Queries/GetStudentScheduleQuery.cs`):**
+> Create `TmsApi.Infrastructure/Caching/CacheKeys.cs`:
 > ```csharp
-> using MediatR;
+> namespace TmsApi.Infrastructure.Caching;
 > 
-> namespace TmsApi.Application.Enrollments.Queries;
-> 
-> public record GetStudentScheduleQuery(int StudentId) : IRequest<ScheduleDto>;
-> 
-> public record ScheduleDto(int StudentId, List<ScheduleItemDto> Courses);
-> 
-> public record ScheduleItemDto(string CourseCode, string Title, string Schedule);
-> ```
-> 
-> **Query Handler Implementation (`Queries/GetStudentScheduleHandler.cs`):**
-> ```csharp
-> using MediatR;
-> using TmsApi.Application.Interfaces;
-> 
-> namespace TmsApi.Application.Enrollments.Queries;
-> 
-> public class GetStudentScheduleHandler(IEnrollmentService repo)
->     : IRequestHandler<GetStudentScheduleQuery, ScheduleDto>
+> public static class CacheKeys
 > {
->     public async Task<ScheduleDto> Handle(
->         GetStudentScheduleQuery query, CancellationToken ct)
->     {
->         var enrollments = await repo.GetByStudentIdAsync(query.StudentId, ct);
->         var items = enrollments.Select(e => new ScheduleItemDto(
->             e.Course.Code,
->             e.Course.Title,
->             "TBD")).ToList();
-> 
->         return new ScheduleDto(query.StudentId, items);
->     }
+>     private const string SchemaVersion = "v2";
+>     
+>     public static string Course(string code) => $"{SchemaVersion}:course:{code}";
+>     public static string CoursesAll => $"{SchemaVersion}:courses:all";
+>     
+>     public const string CoursesTag = "courses";
 > }
 > ```
-> *Note: The third item field ("TBD") acts as a structural placeholder until a property like `Course.MeetingSummary` is expanded inside your underlying database schema layout.*
+> *Design Note: When changing entity properties or payload shapes, increment the constant to `"v3"`. Outdated structures instantly become unreachable across all instances, preventing runtime degradation without manual cache flushing scripts.*
 
 > [!NOTE]
-> **Step 5: Create a ValidationBehavior Pipeline**
+> **Step 3: Create a Cached Course Service with Hit/Miss Observability**
 > 
-> Pipeline behaviors intercept execution blocks before they arrive at their destination handlers. They consolidate cross-cutting concerns (validation, logging, telemetry, security) into reusable components, keeping business handlers focused on core rules.
+> Real-world enterprise operations require explicit telemetry tracking to guarantee system performance. Create an observable caching provider utilizing state tuple tracking to minimize closure allocations.
 > 
-> **Global Validation Middleware (`Behaviors/ValidationBehavior.cs`):**
+> Create `TmsApi.Infrastructure/Services/CachedCourseService.cs`:
 > ```csharp
-> using FluentValidation;
-> using MediatR;
-> 
-> namespace TmsApi.Application.Behaviors;
-> 
-> public class ValidationBehavior<TRequest, TResponse>(
->     IEnumerable<IValidator<TRequest>> validators)
->     : IPipelineBehavior<TRequest, TResponse> where TRequest : notnull
-> {
->     public async Task<TResponse> Handle(
->         TRequest request,
->         RequestHandlerDelegate<TResponse> next,
->         CancellationToken ct)
->     {
->         if (!validators.Any())
->             return await next();
-> 
->         var context = new ValidationContext<TRequest>(request);
->         var failures = validators
->             .Select(v => v.Validate(context))
->             .SelectMany(result => result.Errors)
->             .Where(f => f is not null)
->             .ToList();
-> 
->         if (failures.Count > 0)
->             throw new ValidationException(failures);
-> 
->         return await next();
->     }
-> }
-> ```
-> 
-> **Target Command Validator (`Enrollments/Commands/EnrollStudentValidator.cs`):**
-> ```csharp
-> using FluentValidation;
-> 
-> namespace TmsApi.Application.Enrollments.Commands;
-> 
-> public class EnrollStudentValidator : AbstractValidator<EnrollStudentCommand>
-> {
->     public EnrollStudentValidator()
->     {
->         RuleFor(x => x.StudentId).GreaterThan(0)
->             .WithMessage("Student ID must be a positive number.");
-> 
->         RuleFor(x => x.CourseCode).NotEmpty()
->             .WithMessage("Course code is required.");
-> 
->         RuleFor(x => x.CourseCode).Matches(@"^[A-Z]{3}-\d{3}\$")
->             .WithMessage("Course code must follow the format XXX-000 (e.g., CSE-101).");
->     }
-> }
-> ```
-> *Architectural Decision — Why throw a ValidationException here?*
-> Input structural validation failures are programming or transport errors, not normal business deviations. Because the incoming request payload is explicitly malformed, throwing a centralized exception allows a single downstream `IExceptionHandler` block to map the response to an HTTP `400 Bad Request`. Returning a `Result.Failure(...)` from this point would force you to replicate error translation logic inside every controller.
-
-> [!NOTE]
-> **Step 6: Add a LoggingBehavior with Correlation IDs**
-> 
-> Real-world enterprise pipelines layer multiple processing behaviors sequentially. Tracking diagnostic state transitions requires an active structured logger bundled with distinct correlation identifiers.
-> 
-> **Structured Telemetry Component (`Behaviors/LoggingBehavior.cs`):**
-> ```csharp
-> using System.Diagnostics;
-> using MediatR;
+> using Microsoft.Extensions.Caching.Hybrid;
 > using Microsoft.Extensions.Logging;
+> using TmsApi.Application.DTOs;
+> using TmsApi.Application.Interfaces;
+> using TmsApi.Infrastructure.Caching;
 > 
-> namespace TmsApi.Application.Behaviors;
+> namespace TmsApi.Infrastructure.Services;
 > 
-> public class LoggingBehavior<TRequest, TResponse>(
->     ILogger<LoggingBehavior<TRequest, TResponse>> logger)
->     : IPipelineBehavior<TRequest, TResponse> where TRequest : notnull
+> public class CachedCourseService(
+>     HybridCache cache,
+>     ICourseRepository repo,
+>     ILogger<CachedCourseService> logger)
+>     : ICachedCourseService
 > {
->     public async Task<TResponse> Handle(
->         TRequest request,
->         RequestHandlerDelegate<TResponse> next,
->         CancellationToken ct)
+>     public async Task<CourseDto> GetCourseAsync(string code, CancellationToken ct)
 >     {
->         var requestName = typeof(TRequest).Name;
->         var correlationId = Activity.Current?.TraceId.ToString() ?? Guid.NewGuid().ToString("N");
->         var stopwatch = Stopwatch.StartNew();
+>         var key = CacheKeys.Course(code);
+>         var dbHit = false;
 > 
->         using var scope = logger.BeginScope(new Dictionary<string, object>
->         {
->             ["RequestName"] = requestName,
->             ["CorrelationId"] = correlationId
->         });
-> 
->         logger.LogInformation("Handling {RequestName} (cid={CorrelationId})", requestName, correlationId);
-> 
->         try
->         {
->             var response = await next();
->             stopwatch.Stop();
->             
->             logger.LogInformation(
->                 "Handled {RequestName} in {ElapsedMs}ms (cid={CorrelationId})",
->                 requestName, stopwatch.ElapsedMilliseconds, correlationId);
+>         var dto = await cache.GetOrCreateAsync(
+>             key,
+>             (repo, code),
+>             async (state, token) =>
+>             {
+>                 dbHit = true;
+>                 logger.LogInformation("Cache MISS for {Key} fetching from DB", key);
 >                 
->             return response;
->         }
->         catch (Exception ex)
->         {
->             stopwatch.Stop();
->             
->             logger.LogError(ex,
->                 "Failed {RequestName} after {ElapsedMs}ms (cid={CorrelationId})",
->                 requestName, stopwatch.ElapsedMilliseconds, correlationId);
+>                 var course = await state.repo.GetByCodeAsync(state.code, token)
+>                     ?? throw new NotFoundException(\$"Course {state.code} not found.");
+>                     
+>                 return new CourseDto(
+>                     course.Id, course.Title, course.Code,
+>                     course.MaxCapacity, course.Enrollments.Count);
+>             },
+>             tags: [CacheKeys.CoursesTag],
+>             cancellationToken: ct);
+> 
+>         if (!dbHit)
+>             logger.LogInformation("Cache HIT for {Key}", key);
+> 
+>         return dto;
+>     }
+> 
+>     public async Task<List<CourseDto>> GetAllCoursesAsync(CancellationToken ct)
+>     {
+>         var key = CacheKeys.CoursesAll;
+>         var dbHit = false;
+> 
+>         var list = await cache.GetOrCreateAsync(
+>             key,
+>             repo,
+>             async (state, token) =>
+>             {
+>                 dbHit = true;
+>                 logger.LogInformation("Cache MISS for {Key} fetching from DB", key);
 >                 
->             throw;
->         }
+>                 var courses = await state.GetAllAsync(token);
+>                 return courses.Select(c => new CourseDto(
+>                     c.Id, c.Title, c.Code,
+>                     c.MaxCapacity, c.Enrollments.Count)).ToList();
+>             },
+>             tags: [CacheKeys.CoursesTag],
+>             cancellationToken: ct);
+> 
+>         if (!dbHit)
+>             logger.LogInformation("Cache HIT for {Key}", key);
+> 
+>         return list;
+>     }
+> 
+>     public async Task InvalidateCourseCacheAsync(CancellationToken ct)
+>     {
+>         logger.LogInformation("Invalidating cache tag {Tag}", CacheKeys.CoursesTag);
+>         await cache.RemoveByTagAsync(CacheKeys.CoursesTag, ct);
 >     }
 > }
 > ```
-> *Critical Dependency Order Principle:*
-> MediatR evaluates pipeline behaviors in their exact registration order. You must register `LoggingBehavior` **first** so it completely wraps the subsequent `ValidationBehavior`. This ensures the structured trace logging scopes open before a validation rule failure drops an exception, resulting in clear `Failed EnrollStudentCommand after 3ms` telemetry logs. Reversing this configuration hides validation rejections behind dead air in your diagnostic logs.
+> *Core Optimization Mechanics:*
+> * **Tuple State Passing:** State wrappers (e.g., `(repo, code)`) are explicitly passed directly into the factory delegate. This avoids allocating a new memory closure allocation per query on hot execution paths.
+> * **Observability Flags:** Because `HybridCache` omits public hit/miss status APIs natively, tracking a boolean flag inside the delegate factory function provides clean, zero-overhead diagnostic logs.
 
 > [!NOTE]
-> **Step 7: Wire up IExceptionHandler for Global ProblemDetails**
+> **Step 4: Register Caching Dependencies**
 > 
-> `ValidationBehavior` throws a `ValidationException`, while unexpected anomalies (such as `NullReferenceException` or Entity Framework `DbUpdateException`) can throw at any point in the pipeline. None of these exceptions should reach the client raw or unhandled. .NET ships `IExceptionHandler` to handle exactly this scenario, transforming runtime errors into standard, RFC 7807-compliant `ProblemDetails` payloads.
-> 
-> **Central Exception Interceptor (`ExceptionHandlers/GlobalExceptionHandler.cs`):**
+> Register your cached proxy implementation as a scoped unit-of-work instance within `Program.cs`:
 > ```csharp
-> using FluentValidation;
-> using Microsoft.AspNetCore.Diagnostics;
-> using Microsoft.AspNetCore.Mvc;
+> builder.Services.AddScoped<ICachedCourseService, CachedCourseService>();
+> ```
+
+> [!NOTE]
+> **Step 5: Integrate Proxies into Queries**
 > 
-> namespace TmsApi.Api.ExceptionHandlers;
+> Update your internal MediatR query handlers or reporting services to query `ICachedCourseService` directly instead of targeting your raw database repositories.
+
+> [!NOTE]
+> **Step 6: Enforce Invalidation on Writes**
 > 
-> public class GlobalExceptionHandler(ILogger<GlobalExceptionHandler> logger) : IExceptionHandler
+> To prevent read paths from serving stale states, every command handler executing an insertion, update, or deletion must immediately fire cache tag invalidation tasks:
+> 
+> ```csharp
+> public class UpdateCourseHandler(
+>     ICourseRepository repo,
+>     ICachedCourseService cachedService)
+>     : IRequestHandler<UpdateCourseCommand, bool>
 > {
->     public async ValueTask<bool> TryHandleAsync(
->         HttpContext httpContext, Exception exception, CancellationToken ct)
+>     public async Task<bool> Handle(UpdateCourseCommand command, CancellationToken ct)
 >     {
->         var (status, title, detail, errors) = exception switch
->         {
->             ValidationException ve => (
->                 StatusCodes.Status400BadRequest,
->                 "Validation failed",
->                 "One or more fields are invalid. See errors for details.",
->                 (IDictionary<string, string[]>?)ve.Errors
->                     .GroupBy(e => e.PropertyName)
->                     .ToDictionary(g => g.Key, g => g.Select(e => e.ErrorMessage).ToArray())),
->             _ => (
->                 StatusCodes.Status500InternalServerError,
->                 "Server error",
->                 \$"An unexpected error occurred. Trace ID: {httpContext.TraceIdentifier}",
->                 null)
->         };
-> 
->         if (status == StatusCodes.Status500InternalServerError)
->             logger.LogError(exception, "Unhandled exception (trace={TraceId})", httpContext.TraceIdentifier);
-> 
->         var problem = new ProblemDetails
->         {
->             Status = status,
->             Title = title,
->             Detail = detail,
->             Instance = httpContext.Request.Path
->         };
-> 
->         if (errors is not null) problem.Extensions["errors"] = errors;
-> 
->         httpContext.Response.StatusCode = status;
->         httpContext.Response.ContentType = "application/problem+json";
->         
->         await httpContext.Response.WriteAsJsonAsync(problem, ct);
+>         await repo.UpdateAsync(command, ct);
+>         await cachedService.InvalidateCourseCacheAsync(ct);
 >         return true;
 >     }
 > }
 > ```
-> 
-> **Core Architecture Pillars Implemented:**
-> 1. **Unified Error Contract:** Maps `FluentValidation.ValidationException` to an HTTP `400 Bad Request` with a structured `errors` dictionary keyed by field. This shares the same shape as framework model state failures, ensuring the frontend team handles exactly one validation error format.
-> 2. **Trace ID Correlation:** Logs all unhandled exceptions alongside the active request trace identifier, making it simple to map user complaints directly to server diagnostics.
-> 3. **Data Protection Firewall:** Strips out internal system messages, stack traces, and database connection strings, ensuring infrastructure vulnerabilities are never exposed to the client.
 
-> [!NOTE]
-> **Step 8: Register MediatR, Pipeline Behaviors, and the Global Handler**
-> 
-> Open `TmsApi.Api/Program.cs`. Add the registrations at the top of your `builder.Services` block:
-> 
-> ```csharp
-> builder.Services.AddMediatR(cfg =>
->     cfg.RegisterServicesFromAssembly(typeof(EnrollStudentHandler).Assembly));
-> 
-> builder.Services.AddValidatorsFromAssembly(typeof(EnrollStudentValidator).Assembly));
-> 
-> // LoggingBehavior MUST be registered FIRST so it wraps ValidationBehavior
-> builder.Services.AddTransient(typeof(IPipelineBehavior<,>), typeof(LoggingBehavior<,>));
-> builder.Services.AddTransient(typeof(IPipelineBehavior<,>), typeof(ValidationBehavior<,>));
-> 
-> builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
-> builder.Services.AddProblemDetails();
-> ```
-> 
-> Locate your middleware section down in `Program.cs`. Add the error handling middleware immediately after `var app = builder.Build();` and prior to your routing or endpoint mapping logic:
-> ```csharp
-> app.UseExceptionHandler();
-> ```
-> 
-> *Critical Dependency Order Principle:*
-> The registration sequence determines execution hierarchy. Registering `LoggingBehavior` before `ValidationBehavior` allows the logging mechanism to create a diagnostic scope before validation drops an exception. If you invert this order, input rule rejections bypass your telemetry layer completely.
+#### Step 7: Stampede Protection Logging Verification
+Initialize your application and simulate a sudden, multi-threaded traffic spike using parallel terminal loops.
 
-> [!NOTE]
-> **Step 9: Refactor the Controller Layer**
-> 
-> Replace direct repository or service dependencies inside your controller with MediatR dispatch architecture. Use the typed `Result` match logic to translate domain errors into explicit, REST-compliant HTTP status codes.
-> 
-> **Refactored Controller Implementation (`Controllers/V2/EnrollmentsController.cs`):**
-> ```csharp
-> using Asp.Versioning;
-> using MediatR;
-> using Microsoft.AspNetCore.Mvc;
-> using TmsApi.Application.Enrollments.Commands;
-> using TmsApi.Application.Enrollments.Queries;
-> 
-> namespace TmsApi.Api.Controllers.V2;
-> 
-> [ApiController]
-> [Route("api/v{version:apiVersion}/enrollments")]
-> [ApiVersion("2.0")]
-> public class EnrollmentsController(IMediator mediator) : ControllerBase
-> {
->     [HttpPost]
->     public async Task<IActionResult> Enroll(
->         EnrollStudentCommand command, CancellationToken ct)
->     {
->         var result = await mediator.Send(command, ct);
->         
->         return result.Match<IActionResult>(
->             onSuccess: created => CreatedAtAction(
->                 nameof(GetSchedule),
->                 new { studentId = created.StudentId },
->                 created),
->             onFailure: error =>
->             {
->                 var status = error.Code switch
->                 {
->                     "course_not_found" => StatusCodes.Status404NotFound,
->                     "course_full" or "already_enrolled" => StatusCodes.Status409Conflict,
->                     _ => StatusCodes.Status400BadRequest
->                 };
->                 
->                 return Problem(
->                     statusCode: status,
->                     title: "Enrollment rejected",
->                     detail: error.Message,
->                     type: \$"https://tms.local/errors/{error.Code}");
->             });
->     }
-> 
->     [HttpGet("{studentId}/schedule")]
->     public async Task<IActionResult> GetSchedule(
->         int studentId, CancellationToken ct)
->     {
->         var schedule = await mediator.Send(
->             new GetStudentScheduleQuery(studentId), ct);
->             
->         return Ok(schedule);
->     }
-> }
-> ```
-> *Core Architectural Rule:* 
-> * **HTTP 400 Bad Request:** Indicates a structural formatting issue or malformed request payload (handled uniformly by `IExceptionHandler`).
-> * **HTTP 404 Not Found:** Indicates a well-formed request pointing to an entity identifier that does not exist.
-> * **HTTP 409 Conflict:** Indicates a well-formed request for an existing resource where the current system or business rules forbid the execution state. Avoid flattening all anomalies into a generic 400 response.
+**Execution via PowerShell Terminal Loop:**
+```powershell
+1..50 | ForEach-Object -Parallel {
+    Invoke-RestMethod https://localhost:5001/api/v2/courses | Out-Null
+} -ThrottleLimit 50
+```
 
-> [!NOTE]
-> **Step 10: Test the End-to-End CQRS Processing Pipeline**
-> 
-> Compile your solution and execute your runtime engine from your terminal window:
-> ```bash
-> dotnet build
-> dotnet run --project TmsApi.Api
-> ```
-> Open a secondary terminal client and test all four target validation scenarios sequentially while observing your telemetry console logs.
-> 
-> **Test 1: Valid Enrollment Verification Flow**
-> ```bash
-> curl -i -X POST https://localhost:5001/api/v2/enrollments \
->   -H "Content-Type: application/json" \
->   -d '{"studentId": 1, "courseCode": "CSE-101"}'
-> ```
-> * **Expected Response:** `HTTP/1.1 201 Created` with a `Location` header pointing directly to `/api/v2/enrollments/1/schedule`.
-> * **Expected Console Telemetry Outputs (In Order):**
->   ```text
->   info: Handling EnrollStudentCommand (cid=...)
->   info: Handled EnrollStudentCommand in 47ms (cid=...)
->   ```
-> 
-> **Test 2: Invalid Course-Code Layout Boundary**
-> ```bash
-> curl -i -X POST https://localhost:5001/api/v2/enrollments \
->   -H "Content-Type: application/json" \
->   -d '{"studentId": 1, "courseCode": "invalid"}'
-> ```
-> * **Expected Response:** `HTTP/1.1 400 Bad Request` holding an `application/problem+json` validation error array.
-> * **Expected Console Telemetry Outputs:**
->   ```text
->   info: Handling EnrollStudentCommand (cid=abc123xyz...)
->   fail: Failed EnrollStudentCommand after 3ms (cid=abc123xyz...)
->   FluentValidation.ValidationException: Validation failed...
->   ```
-> * *Structured Trace Rule:* Notice how the tracking token (`cid=abc123xyz...`) correlates across execution limits. Filtering diagnostics on that token maps the request lifecycle seamlessly.
-> 
-> **Test 3: Missing Resource Identifier Rule Check**
-> ```bash
-> curl -i -X POST https://localhost:5001/api/v2/enrollments \
->   -H "Content-Type: application/json" \
->   -d '{"studentId": 1, "courseCode": "ZZZ-999"}'
-> ```
-> * **Expected Response:** `HTTP/1.1 404 Not Found` payload exposing error type text linking to `https://tms.local/errors/course_not_found`.
-> * *Architectural Check:* The engine avoids throwing an exception. It evaluates a `Result.Failure`, loops matching criteria within the controller, and formats a clean hypermedia response block.
-> 
-> **Test 4: Duplicate Registry Constraint Block**
-> Run the Test 1 initialization script a second time using identical properties:
-> ```bash
-> curl -i -X POST https://localhost:5001/api/v2/enrollments \
->   -H "Content-Type: application/json" \
->   -d '{"studentId": 1, "courseCode": "CSE-101"}'
-> ```
-> * **Expected Response:** `HTTP/1.1 409 Conflict` containing type payload pointing directly to `https://tms.local/errors/already_enrolled`.
+**Diagnostic Telemetry Analysis:**
+Filter your application log streams to confirm that the `HybridCache` locks successfully blocked parallel execution traps:
+```text
+# Log Analysis Output Checklist:
+Cache MISS for v2:courses:all fetching from DB  --> (Exactly 1 statement)
+Cache HIT for v2:courses:all                     --> (Exactly 49 statements)
+```
+*Verification Check:* If multiple cache miss messages print simultaneously, stampede locking failed (likely due to using an unsafe `GetAsync` manually followed by a distinct `SetAsync` block instead of calling `GetOrCreateAsync`). Your EF Core database log must reflect exactly one SQL `SELECT` transaction across all 50 parallel requests.
+
+#### Step 8: Verify Tag Invalidation Cycles
+Fire a data modification command to check real-time pipeline invalidation behavior:
+```bash
+curl -X PUT https://localhost:5001/api/v2/courses/1 \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Updated title"}'
+```
+Your logging provider must immediately print out the invalidation event:
+```text
+Invalidating cache tag courses
+```
+*Expected Lifecycle Result Summary:*
+* **Cold Caching Baseline:** 50 multi-threaded calls $\rightarrow$ Exactly 1 DB call, 1 `MISS` telemetry log, 49 `HIT` telemetry logs.
+* **Warm Caching Baseline:** 50 multi-threaded calls $\rightarrow$ 0 DB queries, 50 `HIT` telemetry logs.
+* **Post-Invalidation Execution:** The subsequent request produces exactly 1 new `MISS`, immediately followed by matching `HIT` parameters.
