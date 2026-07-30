@@ -6,7 +6,10 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Scalar.AspNetCore;
 using TmsApi.Application.Interfaces;
-
+using TmsApi.Api.Middlewares;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Versioning;
+using Microsoft.AspNetCore.Mvc.ApiExplorer;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -27,6 +30,20 @@ builder.Services.AddOptions<PaymentOptions>()
 builder.Services.AddScoped<ICourseService, CourseService>();
 builder.Services.AddScoped<IEnrollmentService, EnrollmentService>();
 
+builder.Services.AddApiVersioning(options =>
+{
+    options.DefaultApiVersion = new ApiVersion(1, 0);
+    options.AssumeDefaultVersionWhenUnspecified = true;
+    options.ReportApiVersions = true;
+    options.ApiVersionReader = new UrlSegmentApiVersionReader();
+});
+
+// Add API Explorer (needed for Swagger/OpenAPI + versioning)
+builder.Services.AddVersionedApiExplorer(options =>
+{
+    options.GroupNameFormat = "'v'VVV"; // e.g. v1, v2
+    options.SubstituteApiVersionInUrl = true;
+});
 
 builder.Services.AddControllers();
 
@@ -41,6 +58,9 @@ builder.Host.UseDefaultServiceProvider(options =>
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
+
+// Middleware: stamp V1 responses with deprecation headers
+app.UseMiddleware<V1DeprecationMiddleware>();
 
 using (var scope = app.Services.CreateScope())
 {
@@ -122,4 +142,3 @@ if (app.Environment.IsDevelopment())
     await DataSeeder.SeedAsync(context);
 }
 app.Run();
-
