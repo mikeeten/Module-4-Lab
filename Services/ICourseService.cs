@@ -9,4 +9,6 @@ public interface ICourseService
 
     Task<bool> CodeExistsAsync(string code, CancellationToken ct);
     // ✅ Reason: Pre-check for duplicate course codes → prevents DB crash on unique index violation.
+
+    Task<PagedResponse<CourseResponseDto>> GetCoursesAsync(PagedRequest request, CancellationToken ct);
 }
