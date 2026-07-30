@@ -95,4 +95,7 @@ public class CourseService(TmsDbContext context, ILogger<CourseService> logger) 
             PageSize = request.PageSize
         };
     }
+        public async Task<Course?> GetByCodeAsync(string code, CancellationToken ct) => await context.Courses
+        .Include(c => c.Enrollments)
+        .FirstOrDefaultAsync(c => c.Code == code, ct);
 }
