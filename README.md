@@ -1,160 +1,159 @@
-### Exercise 3: Status Codes and Business Rule Errors (LO 6.3)
+### Exercise 4: Pagination, Filtering, and the Audit Filter (LO 6.4)
 
-**Context:** The Exercise 1 + 2 path handles input validation cleanly but breaks on two business rule failures. First, posting a duplicate course code returns a `500 Internal Server Error` because the unique-index `INSERT` constraint crashes inside `SaveChangesAsync`. Second, when enrolling a student into a full course, the application should return an HTTP `409 Conflict` instead of a system crash. You will fix both issues by checking the rule conditions before the database triggers an exception.
+**Context:** Fetching data unconstrained degrades database performance as tables scale up over time. You will make pagination mandatory with capped sizes, a stable sort criteria, and a `PagedResponse<T>` shape that frontend frameworks like Angular can render cleanly. Then, you will register a global `AuditLogFilter` to isolate cross-cutting concerns outside of your controller actions.
+
+This exercise has four interdependent parts. Proceed in order: Part B depends on Part A’s types, Part C depends on Part B’s controller action, and Part D leverages the configured pipelines to yield infrastructure telemetry.
 
 > [!NOTE]
-> **Step 1: Add the Duplicate-Code Check to the Service**
+> **Part A: Define the Pagination Data Contracts**
 > 
-> Extend the interface contract `Services/ICourseService.cs`:
+> Create `Dtos/PagedRequest.cs` to safely parse and clamp query string properties:
+> ```csharp
+> namespace Tms.Api.Dtos;
+> 
+> public record PagedRequest
+> {
+>     private const int MaxPageSize = 50;
+>     private int _pageSize = 20;
+> 
+>     public int Page { get; init; } = 1;
+> 
+>     public int PageSize
+>     {
+>         get => _pageSize;
+>         init => _pageSize = value < 1 ? 20 : value > MaxPageSize ? MaxPageSize : value;
+>     }
+> 
+>     public string? Search { get; init; }
+>     public string OrderBy { get; init; } = "Title";
+>     public bool Descending { get; init; }
+> }
+> ```
+> 
+> Create `Dtos/PagedResponse.cs` to model the unified collection response container:
+> ```csharp
+> namespace Tms.Api.Dtos;
+> 
+> public record PagedResponse<T>
+> {
+>     public required IReadOnlyList<T> Items { get; init; }
+>     public required int TotalCount { get; init; }
+>     public required int Page { get; init; }
+>     public required int PageSize { get; init; }
+> 
+>     public int TotalPages => (int)Math.Ceiling(TotalCount / (double)PageSize);
+>     public bool HasPrevious => Page > 1;
+>     public bool HasNext => Page < TotalPages;
+> }
+> ```
+> *Production API Patterns Implemented:* 
+> * **Clamped Size Gates:** Single source of truth constants prevent system resource depletion by mapping oversized requests (like `?pageSize=10000`) straight down to a limit of `50`.
+> * **Computed Properties:** Boolean flags (`HasNext`, `HasPrevious`) are calculated dynamically within public get accessors so consumer applications can toggle pagination buttons instantly.
+
+> [!NOTE]
+> **Part B: Add the Paginated GET Action**
+> 
+> Open `Controllers/CoursesController.cs` and insert this query action alongside your single item lookups:
+> ```csharp
+> [HttpGet]
+> public async Task<IActionResult> GetCourses([FromQuery] PagedRequest request, CancellationToken ct)
+> {
+>     var result = await courseService.GetCoursesAsync(request, ct);
+>     return Ok(result);
+> }
+> ```
+> *Design Note: The `[FromQuery]` attribute binds routing parameters directly from query-string strings (e.g., `?page=2&pageSize=10`). Without it, the framework default maps from the body, which violates REST constraints.*
+
+> [!NOTE]
+> **Part C: Implement GetCoursesAsync in the Service**
+> 
+> Extend the service contract definition inside `Services/ICourseService.cs`:
 > ```csharp
 > public interface ICourseService
 > {
 >     Task<CourseResponseDto?> GetByIdAsync(int id, CancellationToken ct);
 >     Task<CourseResponseDto> CreateAsync(CreateCourseRequest request, CancellationToken ct);
 >     Task<bool> CodeExistsAsync(string code, CancellationToken ct);
+>     Task<PagedResponse<CourseResponseDto>> GetCoursesAsync(PagedRequest request, CancellationToken ct);
 > }
 > ```
 > 
-> Implement the check in `Services/CourseService.cs`:
+> Open `Services/CourseService.cs` and review the tasks required to assemble your translation logic block. Computing your query counts *after* using skip triggers a strict evaluation error:
 > ```csharp
-> public Task<bool> CodeExistsAsync(string code, CancellationToken ct) =>
->     context.Courses.AsNoTracking().AnyAsync(c => c.Code == code, ct);
-> ```
-> *Design Note: `AnyAsync` translates directly to `SELECT EXISTS (SELECT 1 ... LIMIT 1)`, which stops execution at the very first matching row on the database engine.*
-
-> [!NOTE]
-> **Step 2: Have the Controller Return 409 Conflict**
-> 
-> In `Controllers/CoursesController.cs`, update your creation action with the business rule pre-check pattern:
-> ```csharp
-> [HttpPost]
-> public async Task<IActionResult> CreateCourse(CreateCourseRequest request, CancellationToken ct)
+> public async Task<PagedResponse<CourseResponseDto>> GetCoursesAsync(PagedRequest request, CancellationToken ct)
 > {
->     // TODO 1: Call courseService.CodeExistsAsync(request.Code, ct).
->     // If it returns true, return Conflict(new ProblemDetails { ... }) with:
->     // Title = "Course code already exists"
->     // Detail = \$"A course with code '{request.Code}' is already registered."
->     // Status = StatusCodes.Status409Conflict
->     // Note: You do not need a try/catch block here; the framework's ProblemDetails middleware handles exceptions.
+>     // TODO 1: Start with a no-tracking IQueryable<Course>:
+>     // IQueryable<Course> query = context.Courses.AsNoTracking();
 >     
->     var result = await courseService.CreateAsync(request, ct);
->     return CreatedAtAction(nameof(GetCourseById), new { id = result.Id }, result);
+>     // TODO 2: If request.Search has a value, append a Where clause:
+>     // query = query.Where(c => EF.Functions.ILike(c.Title, \("\%{request.Search}\%") \vert{}\vert{} EF.Functions.ILike(c.Code, \)"%{request.Search}%"));
+>     // Note: ILike performs a case-insensitive search natively on PostgreSQL.
+>     
+>     // TODO 3: Count BEFORE paging:
+>     // var totalCount = await query.CountAsync(ct);
+>     // Always execute Count before applying Skip/Take to measure the total dataset size rather than the slice.
+>     
+>     // TODO 4: Apply OrderBy, then Skip/Take, then Select projection.
+>     // Branch on request.OrderBy in { "Title", "Code", "MaxCapacity" } and apply Descending if requested.
+>     // Fallback safely to "Title" if unknown sorting keys arrive to prevent un-translatable tree crashes.
+>     
+>     // TODO 5: Materialise:
+>     // var items = await sortedQuery
+>     //     .Skip((request.Page - 1) * request.PageSize)
+>     //     .Take(request.PageSize)
+>     //     .Select(c => new CourseResponseDto(c.Id, c.Code, c.Title, c.MaxCapacity, c.Enrollments.Count))
+>     //     .ToListAsync(ct);
+>     
+>     // TODO 6: Return new PagedResponse<CourseResponseDto> { Items = items, TotalCount = totalCount, Page = request.Page, PageSize = request.PageSize };
+>     
+>     throw new NotImplementedException();
 > }
 > ```
-> *Anti-Pattern Warning: Avoid returning `200 OK` for error conditions (Status Smokescreen) or returning a `409` status code without a valid `ProblemDetails` body object contractual schema (Missing Contract).*
+> *Note on SQL Telemetry:* A properly mapped pipeline generates exactly two logs: one `SELECT COUNT(*)` block and one structured statement containing `LIMIT` and `OFFSET` clauses. If your console fires 26 updates, your projection logic is leaking data structures out of database RAM into your server memory.
 
 > [!NOTE]
-> **Step 3: Add the Enrollment Architecture Layer**
+> **Part D: Add the Global Audit Filter**
 > 
-> Create the input validation model at `Dtos/EnrollStudentRequest.cs`:
+> Cross-cutting operations belong in isolated infrastructure filters rather than being duplicated inside every manual action method. 
+> 
+> Create `Filters/AuditLogFilter.cs`:
 > ```csharp
-> using System.ComponentModel.DataAnnotations;
+> using Microsoft.AspNetCore.Mvc.Filters;
 > 
-> namespace Tms.Api.Dtos;
+> namespace Tms.Api.Filters;
 > 
-> public record EnrollStudentRequest
+> public class AuditLogFilter(ILogger<AuditLogFilter> logger) : IActionFilter
 > {
->     [Range(1, int.MaxValue, ErrorMessage = "StudentId must be a positive integer.")]
->     public required int StudentId { get; init; }
-> }
-> ```
-> 
-> Create the data output contract at `Dtos/EnrollmentResponseDto.cs`:
-> ```csharp
-> namespace Tms.Api.Dtos;
-> 
-> public record EnrollmentResponseDto(
->     int Id,
->     int CourseId,
->     int StudentId,
->     DateTime EnrolledAt);
-> ```
-> 
-> Define the service contract at `Services/IEnrollmentService.cs`:
-> ```csharp
-> namespace Tms.Api.Services;
-> 
-> public interface IEnrollmentService
-> {
->     Task<EnrollmentResponseDto?> GetByIdAsync(int courseId, int id, CancellationToken ct);
->     Task<EnrollmentResponseDto> CreateAsync(int courseId, EnrollStudentRequest request, CancellationToken ct);
-> }
-> ```
-> 
-> Implement the base context mappings within `Services/EnrollmentService.cs`:
-> ```csharp
-> public class EnrollmentService(TmsDbContext context, ILogger<EnrollmentService> logger) : IEnrollmentService
-> {
->     public Task<EnrollmentResponseDto?> GetByIdAsync(int courseId, int id, CancellationToken ct) =>
->         context.Enrollments
->             .AsNoTracking()
->             .Where(e => e.Id == id && e.CourseId == courseId)
->             .Select(e => new EnrollmentResponseDto(e.Id, e.CourseId, e.StudentId, e.EnrolledAt))
->             .FirstOrDefaultAsync(ct);
-> 
->     public async Task<EnrollmentResponseDto> CreateAsync(int courseId, EnrollStudentRequest request, CancellationToken ct)
+>     public void OnActionExecuting(ActionExecutingContext context)
 >     {
->         // TODO 2: Insert a new Enrollment with CourseId = courseId, StudentId = request.StudentId,
->         // and EnrolledAt = DateTime.UtcNow. SaveChangesAsync(ct), log info, then re-read
->         // through GetByIdAsync(courseId, enrollment.Id, ct).
->         throw new NotImplementedException();
+>         var route = context.HttpContext.Request.Path;
+>         var method = context.HttpContext.Request.Method;
+>         logger.LogInformation("TMS API call: {Method} {Route}", method, route);
+>     }
+> 
+>     public void OnActionExecuted(ActionExecutedContext context)
+>     {
+>         var status = context.HttpContext.Response.StatusCode;
+>         logger.LogInformation("TMS API response: {StatusCode}", status);
 >     }
 > }
 > ```
 > 
-> Register your service inside `Program.cs` alongside the existing configurations:
+> Register the instance globally inside your `Program.cs` composition pipeline block:
 > ```csharp
-> builder.Services.AddScoped<IEnrollmentService, EnrollmentService>();
-> ```
-
-> [!NOTE]
-> **Step 4: Build the Nested REST Controller**
-> 
-> Create `Controllers/EnrollmentsController.cs` to manage the sub-resource endpoint paths:
-> ```csharp
-> using Microsoft.AspNetCore.Mvc;
-> using Tms.Api.Dtos;
-> using Tms.Api.Services;
-> 
-> namespace Tms.Api.Controllers;
-> 
-> [ApiController]
-> [Route("api/courses/{courseId:int}/enrollments")]
-> public class EnrollmentsController(
->     ICourseService courseService,
->     IEnrollmentService enrollmentService) : ControllerBase
+> builder.Services.AddControllers(options =>
 > {
->     [HttpGet("{id:int}", Name = nameof(GetEnrollment))]
->     public async Task<IActionResult> GetEnrollment(int courseId, int id, CancellationToken ct)
->     {
->         var enrollment = await enrollmentService.GetByIdAsync(courseId, id, ct);
->         return enrollment is not null ? Ok(enrollment) : NotFound();
->     }
-> 
->     [HttpPost]
->     public async Task<IActionResult> EnrollStudent(int courseId, EnrollStudentRequest request, CancellationToken ct)
->     {
->         // TODO 3: Look up the parent course (courseService.GetByIdAsync). If null, return NotFound().
->         // Then check capacity (course.EnrollmentCount >= course.MaxCapacity).
->         // If full, return Conflict(new ProblemDetails { ... }) with:
->         // Title = "Course is full"
->         // Detail = \$"Course '{course.Title}' has reached its maximum capacity of {course.MaxCapacity}."
->         // Status = StatusCodes.Status409Conflict
->         // Otherwise, call enrollmentService.CreateAsync and return CreatedAtAction(nameof(GetEnrollment),
->         // new { courseId, id = enrollment.Id }, enrollment).
->         throw new NotImplementedException();
->     }
-> }
+>     options.Filters.Add<AuditLogFilter>();
+> });
 > ```
-> *The order matters: 404 before 409. A client posting into a course that does not exist deserves the 404, not a 409 about a course that was never there.*
+> *Design Note: Using the generic `Add<T>()` registration pattern ensures the service container successfully maps and injects `ILogger<AuditLogFilter>` arguments for you automatically.*
 
-#### Step 5: Verification and Testing Matrix
+#### Step 5: Verification and Target Integration Matrix
 
-| Step | Action | Expected Status | Expected Body / Header |
+| Step | Action | Expected Status | Expected Body / Observation |
 | :--- | :--- | :--- | :--- |
-| **1** | **POST** `/api/courses` with a code from earlier (e.g., `CSE-101`) | `409 Conflict` | `{ "title": "Course code already exists", "status": 409, "detail": "A course with code 'CSE-101' …" }` |
-| **2** | Create a fresh course `CSE-103` with `maxCapacity: 1`. Then **POST** `/api/courses/{id}/enrollments` with body: `{ "studentId": 1 }` | `201 Created` | `Location` header points at `GetEnrollment`; response body contains the new `EnrollmentResponseDto`. |
-| **3** | Repeat step 2’s **POST** (so course `CSE-103` is now full at 1/1 capacity) | `409 Conflict` | `{ "title": "Course is full", "status": 409, "detail": "Course '…' has reached its maximum capacity of 1." }` |
-| **4** | **POST** `/api/courses/9999/enrollments` with body: `{ "studentId": 1 }` | `404 Not Found` | Empty body or standard framework `ProblemDetails` JSON schema payload. |
-
-*Note: Step 2 assumes a Student with `Id = 1` exists from your template seed data. If it does not, create one manually or pick an existing alternative `StudentId` from your logs.*
+| **1** | **GET** `/api/courses?page=1&pageSize=10` | `200 OK` | `items.length == 10`, `totalCount == 25`, `totalPages == 3`, `hasNext == true`, `hasPrevious == false` |
+| **2** | **GET** `/api/courses?page=3&pageSize=10` | `200 OK` | `items.length == 5`, `totalCount == 25`, `hasNext == false`, `hasPrevious == true` |
+| **3** | **GET** `/api/courses?pageSize=9999` | `200 OK` | `pageSize == 50` inside the response body payload (confirms the internal constraints clamped the value). |
+| **4** | **GET** `/api/courses?search=fund` | `200 OK` | One specific course array element matches: `CSE-101 Web Development Fundamentals`, `totalCount == 1`. |
+| **5** | **GET** `/api/courses?orderBy=Code&descending=true&pageSize=10` | `200 OK` | Items are successfully sorted descending according to code values (`UX-201`, `UX-101`, etc.). |
