@@ -38,4 +38,21 @@ public class EnrollmentService(TmsDbContext context, ILogger<EnrollmentService> 
             .Where(e => e.CourseId == courseId)
             .Select(e => new EnrollmentResponseDto(e.Id, e.CourseId, e.StudentId, e.EnrolledAt))
             .ToListAsync(ct);
+
+    public async Task<bool> ExistsAsync(int studentId, string courseCode, CancellationToken ct) =>
+        await context.Enrollments
+            .Include(e => e.Course)
+            .AnyAsync(e => e.StudentId == studentId && e.Course.Code == courseCode, ct);
+
+    public async Task AddAsync(Enrollment enrollment, CancellationToken ct)
+    {
+        context.Enrollments.Add(enrollment);
+        await context.SaveChangesAsync(ct);
+    }
+
+    public async Task<List<Enrollment>> GetByStudentIdAsync(int studentId, CancellationToken ct) =>
+        await context.Enrollments
+            .Include(e => e.Course)
+            .Where(e => e.StudentId == studentId)
+            .ToListAsync(ct);        
 }
