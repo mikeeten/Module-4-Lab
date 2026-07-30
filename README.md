@@ -1,100 +1,94 @@
-### Exercise 5: HATEOAS Links with LinkGenerator (LO 6.5)
+### Exercise 6: Scalar Documentation and Endpoint Metadata (LO 6.6)
 
-**Context:** Hard-coding sub-resource paths inside client applications creates tight coupling; renaming a routing endpoint breaks front-end components instantly. Hypermedia As The Engine Of Application State (HATEOAS) transitions that boundary to the API: responses include the explicit links client applications should execute next. 
-
-Furthermore, hard-coding strings like `"/api/courses/" + id` inside backend logic duplicates routing layouts and breaks silently during updates. Modern .NET microservices leverage the system `LinkGenerator` engine so resource URLs derive safely from existing pipeline annotations.
+**Context:** A potential integration partner opens your OpenAPI documentation page and finds endpoints listed with no descriptions, no response types, and no logical grouping. They email you asking what `POST /api/courses` returns on validation failure. The right answer is not to write a manual document—it is to decorate your API so Scalar automatically turns into a self-service integration guide.
 
 > [!NOTE]
-> **Step 1: Define the Hypermedia Link Contract**
+> **Step 1: Decorate CoursesController Actions**
 > 
-> Create `Dtos/LinkDto.cs` to model hypermedia metadata:
+> Open `Controllers/CoursesController.cs`. Add metadata attributes to your existing actions. The `[Tags("Courses")]` attribute belongs on the controller class level so that all course endpoints group together in Scalar:
+> 
 > ```csharp
-> namespace Tms.Api.Dtos;
-> 
-> public record LinkDto(string Href, string Rel, string Method);
-> ```
-
-> [!NOTE]
-> **Step 2: Define the Rich Resource Detail Object**
-> 
-> Create `Dtos/CourseDetailDto.cs`. This complex representation aggregates properties from `CourseResponseDto` while injecting an active hyperlinks array.
-> 
-> *Note: Collection endpoints continue to serve plain response shapes—injecting rich web graphs into large paged index tables creates unnecessary data payload overhead.*
-> ```csharp
-> namespace Tms.Api.Dtos;
-> 
-> public record CourseDetailDto
-> {
->     public required int Id { get; init; }
->     public required string Code { get; init; }
->     public required string Title { get; init; }
->     public required int MaxCapacity { get; init; }
->     public required int EnrollmentCount { get; init; }
->     public required IReadOnlyList<LinkDto> Links { get; init; }
-> }
-> ```
-
-> [!NOTE]
-> **Step 3: Inject LinkGenerator into the Controller Infrastructure**
-> 
-> Update the constructor requirements inside `Controllers/CoursesController.cs` to request the built-in system mapping dependencies:
-> ```csharp
-> using Microsoft.AspNetCore.Mvc;
-> using Microsoft.AspNetCore.Routing;
-> using Tms.Api.Dtos;
-> using Tms.Api.Services;
-> 
-> namespace Tms.Api.Controllers;
-> 
 > [ApiController]
 > [Route("api/courses")]
+> [Tags("Courses")]
+> [Produces("application/json")]
+> [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status500InternalServerError)]
 > public class CoursesController(
 >     ICourseService courseService,
 >     LinkGenerator linkGenerator) : ControllerBase
 > {
->     // ... existing actions ...
+>     [HttpGet]
+>     [ProducesResponseType(typeof(PagedResponse<CourseResponseDto>), StatusCodes.Status200OK)]
+>     [EndpointSummary("List courses with pagination")]
+>     [EndpointDescription("Returns a paginated, optionally filtered list of TMS courses. PageSize is capped at 50.")]
+>     public async Task<IActionResult> GetCourses(
+>         [FromQuery] PagedRequest request, CancellationToken ct) { /* unchanged */ }
+> 
+>     [HttpGet("{id:int}", Name = nameof(GetCourseById))]
+>     [ProducesResponseType(typeof(CourseDetailDto), StatusCodes.Status200OK)]
+>     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+>     [EndpointSummary("Get a course by ID")]
+>     [EndpointDescription("Returns course details with HATEOAS links. Returns 404 if the course does not exist.")]
+>     public async Task<IActionResult> GetCourseById(int id, CancellationToken ct) { /* unchanged */ }
+> 
+>     [HttpPost]
+>     [ProducesResponseType(typeof(CourseResponseDto), StatusCodes.Status201Created)]
+>     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
+>     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+>     [EndpointSummary("Create a new course")]
+>     [EndpointDescription("Creates a course with a unique code. Returns 409 if the course code already exists.")]
+>     public async Task<IActionResult> CreateCourse(
+>         CreateCourseRequest request, CancellationToken ct) { /* unchanged */ }
 > }
 > ```
+> *Production API Habits Implemented:*
+> * `[Produces("application/json")]`: Explicitly declares the response content type so Scalar populates correct `Accept` and `Content-Type` headers in its interactive testing panels.
+> * Class-Level `ProducesResponseType`: Declares the catch-all `500 Internal Server Error` mapping once so every action inherits it automatically.
+> * Class-Level `[Tags]`: Organizes operations inside collapsible dashboard nodes cleanly without individual endpoint drift.
 
 > [!NOTE]
-> **Step 4: Refactor GetCourseById to Output Hypermedia Contracts**
+> **Step 2: Decorate EnrollmentsController Actions**
 > 
-> Refactor your lookup logic block. Hand-rolling literal path text inside your resource loops triggers validation errors during architecture evaluations:
+> Open `Controllers/EnrollmentsController.cs` and apply matching documentation metadata decorators:
+> 
 > ```csharp
-> [HttpGet("{id:int}", Name = nameof(GetCourseById))]
-> public async Task<IActionResult> GetCourseById(int id, CancellationToken ct)
+> [ApiController]
+> [Route("api/courses/{courseId:int}/enrollments")]
+> [Tags("Enrollments")]
+> [Produces("application/json")]
+> [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status500InternalServerError)]
+> public class EnrollmentsController(
+>     ICourseService courseService,
+>     IEnrollmentService enrollmentService) : ControllerBase
 > {
->     var course = await courseService.GetByIdAsync(id, ct);
->     if (course is null) return NotFound();
+>     [HttpGet(Name = "ListCourseEnrollments")]
+>     [ProducesResponseType(typeof(IReadOnlyList<EnrollmentResponseDto>), StatusCodes.Status200OK)]
+>     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+>     [EndpointSummary("List enrolments for a course")]
+>     public async Task<IActionResult> GetEnrollments(int courseId, CancellationToken ct) { /* unchanged */ }
 > 
->     // TODO 1: Use linkGenerator.GetPathByName(HttpContext, routeName, values) to build each href.
->     // Reference the explicit system action markers:
->     // - nameof(GetCourseById) mapping toward /api/courses/{id}
->     // - nameof(GetEnrollment) mapping toward /api/courses/{courseId}/enrollments/{id}
->     // Note: For collection-level enrollment operations, append Name = "ListCourseEnrollments" 
->     // on the EnrollmentsController GET route or leverage linkGenerator.GetPathByAction.
+>     [HttpGet("{id:int}", Name = nameof(GetEnrollment))]
+>     [ProducesResponseType(typeof(EnrollmentResponseDto), StatusCodes.Status200OK)]
+>     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+>     [EndpointSummary("Get one enrolment for a course")]
+>     public async Task<IActionResult> GetEnrollment(int courseId, int id, CancellationToken ct) { /* unchanged */ }
 > 
->     // TODO 2: Build a List<LinkDto> collection containing these exact states:
->     // - { rel: "self", method: "GET", href: GetCourseById with value { id } }
->     // - { rel: "update", method: "PUT", href: GetCourseById with value { id } }
->     // - { rel: "delete", method: "DELETE", href: GetCourseById with value { id } }
->     // - { rel: "enrollments", method: "GET", href: target enrollment collection path }
->     // Conditional state rule execution:
->     // If course.EnrollmentCount < course.MaxCapacity, dynamically include:
->     // - { rel: "enroll", method: "POST", href: target enrollment collection path }
->     
->     // TODO 3: Construct a new CourseDetailDto wrapping your course data plus the links list, then return Ok(detailDto).
->     throw new NotImplementedException();
+>     [HttpPost]
+>     [ProducesResponseType(typeof(EnrollmentResponseDto), StatusCodes.Status201Created)]
+>     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
+>     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+>     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+>     [EndpointSummary("Enrol a student in a course")]
+>     [EndpointDescription("Returns 404 if the course does not exist, 409 if the course has reached MaxCapacity.")]
+>     public async Task<IActionResult> EnrollStudent(
+>         int courseId, EnrollStudentRequest request, CancellationToken ct) { /* unchanged */ }
 > }
 > ```
-> *Production Null-Handling Rule:* `GetPathByName` outputs nullable paths if targeted parameters mismatch structural constraints. Always guarantee and test that your output definitions align to prevent leaking `null` properties across the wire.
 
-#### Step 5: Verification and Hypermedia State Validation
-
-| Step | Action | Expected Status | Expected Body / Observation |
-| :--- | :--- | :--- | :--- |
-| **1** | **GET** `/api/courses/1`<br>*(Using an available course below capacity)* | `200 OK` | Body fields are populated, alongside a links array containing 5 clean entries (`self`, `update`, `delete`, `enrollments`, `enroll`). |
-| **2** | Follow the `enrollments` hyperlink path fetched in step 1 via a secondary **GET** request | `200 OK` | Safely evaluates and loads the underlying enrollment registry collection for that distinct course object. |
-| **3** | Append enrollments via **POST** to that course until `EnrollmentCount == MaxCapacity` | `201 Created` | Each individual operation successfully updates the system state counters. |
-| **4** | **GET** `/api/courses/{id}` again now that capacity boundaries match | `200 OK` | The links collection drops to exactly `4` entries—the conditional `enroll` relationship link is removed automatically. |
-| **5** | Inspect any generated hypermedia string property across your outputs | *Telemetry Check* | The routes must evaluate as a proper application path starting with `/api/courses/...`—never a literal token or `null`. |
+#### Step 3: Visual Verification Checklist
+Navigate to `https://localhost:<port>/scalar/v1` and ensure the following interactive dashboard criteria match:
+1. **Collapsible Navigation Groups:** The left-hand panel distinctly breaks operations down into **Courses** and **Enrollments** tags.
+2. **Creation Schema Contract (`POST /api/courses`):** The summary displays *"Create a new course"*, exposing complete model formats for `201 Created` (`CourseResponseDto`), `400 Bad Request` (`ValidationProblemDetails`), and `409 Conflict` (`ProblemDetails`).
+3. **Detail Schema Contract (`GET /api/courses/{id}`):** The summary displays *"Get a course by ID"*, explicitly revealing the nested `links` array metadata inside the `CourseDetailDto` engine schema.
+4. **Live Execution Test:** Clicking **"Try It"** with an `id = 1` yields a valid json output containing valid, non-null hypermedia link references.
+5. **Complex Mapping Visibility:** The student enrollment request action successfully catalogs all 4 potential HTTP response codes (`201`, `400`, `404`, and `409`) to remove external integration ambiguity.
