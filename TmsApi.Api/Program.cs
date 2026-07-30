@@ -9,6 +9,8 @@ using TmsApi.Application.Interfaces;
 using TmsApi.Api.Middlewares;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Versioning;
+using Microsoft.Extensions.Caching.Hybrid;
+using TmsApi.Infrastructure.caching;
 using Microsoft.AspNetCore.Mvc.ApiExplorer;
 // using Asp.Versioning;
 using TmsApi.Api.ExceptionHandlers;
@@ -18,12 +20,14 @@ using FluentValidation;
 using MediatR;
 
 
+
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddMediatR(cfg =>
     cfg.RegisterServicesFromAssembly(typeof(EnrollStudentHandler).Assembly));
 
 builder.Services.AddValidatorsFromAssembly(typeof(EnrollStudentValidator).Assembly);
+builder.Logging.SetMinimumLevel(LogLevel.Information);
 
 // LoggingBehavior FIRST—it must wrap ValidationBehavior
 builder.Services.AddTransient(typeof(IPipelineBehavior<,>), typeof(LoggingBehavior<,>));
@@ -47,6 +51,17 @@ builder.Services.AddOptions<PaymentOptions>()
 
 builder.Services.AddScoped<ICourseService, CourseService>();
 builder.Services.AddScoped<IEnrollmentService, EnrollmentService>();
+
+builder.Services.AddHybridCache(options =>
+{
+    options.DefaultEntryOptions = new HybridCacheEntryOptions
+    {
+        Expiration = TimeSpan.FromMinutes(10),
+        LocalCacheExpiration = TimeSpan.FromMinutes(2)
+    };
+});
+
+builder.Services.AddScoped<ICachedCourseService, CachedCourseService>();
 
 builder.Services.AddApiVersioning(options =>
 {
