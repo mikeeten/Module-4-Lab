@@ -1,0 +1,24 @@
+using Microsoft.AspNetCore.Mvc;
+using using TmsApi.Application.DTOs;
+;
+using using TmsApi.Infrastructure.services;
+;
+
+namespace TmsApi.Api.Controllers;
+
+[ApiController]
+[Route("api/courses/{courseId:int}/enrollments")]
+public class EnrollmentsController(
+    ICourseService courseService,
+    IEnrollmentService enrollmentService) : ControllerBase
+{
+    [HttpGet(Name = "ListCourseEnrollments")]
+    public async Task<IActionResult> GetEnrollments(int courseId, CancellationToken ct)
+    {
+        var course = await courseService.GetByIdAsync(courseId, ct);
+        if (course is null) return NotFound();
+
+        var enrollments = await enrollmentService.GetByCourseAsync(courseId, ct);
+        return Ok(enrollments);
+    }
+}
