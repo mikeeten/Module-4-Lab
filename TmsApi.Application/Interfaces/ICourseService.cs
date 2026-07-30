@@ -1,6 +1,6 @@
 using TmsApi.Application.DTOs;
 using TmsApi.Domain.Entities;
-
+using TmsApi.Application.Courses.Commands;
 namespace TmsApi.Application.Interfaces;
 
 public interface ICourseService
@@ -13,4 +13,7 @@ public interface ICourseService
     Task<PagedResponse<CourseResponseDto>> GetCoursesAsync(PagedRequest request, CancellationToken ct);
 
     Task<Course?> GetByCodeAsync(string code, CancellationToken ct);
+    Task<List<Course>> GetAllAsync(CancellationToken ct);
+    Task UpdateAsync(UpdateCourseCommand command, CancellationToken ct);
+     
 }

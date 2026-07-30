@@ -5,6 +5,7 @@ using TmsApi.Domain.Entities;
 using TmsApi.Infrastructure.Persistence.Configurations;
 using Microsoft.Extensions.Logging;
 using TmsApi.Application.Interfaces;
+using TmsApi.Application.Courses.Commands; // make sure this is at the top
 
 namespace TmsApi.Infrastructure.Persistence;
 
@@ -98,4 +99,20 @@ public class CourseService(TmsDbContext context, ILogger<CourseService> logger) 
         public async Task<Course?> GetByCodeAsync(string code, CancellationToken ct) => await context.Courses
         .Include(c => c.Enrollments)
         .FirstOrDefaultAsync(c => c.Code == code, ct);
+     public async Task UpdateAsync(UpdateCourseCommand command, CancellationToken ct)
+    {
+        var course = await context.Courses.FindAsync(new object?[] { command.Id }, ct);
+        if (course is null) throw new Exception($"Course {command.Id} not found.");
+
+        course.Title = command.Title;
+        await context.SaveChangesAsync(ct);
+    }
+
+    public async Task<List<Course>> GetAllAsync(CancellationToken ct)
+   {
+    return await context.Courses
+        .Include(c => c.Enrollments)
+        .ToListAsync(ct);
+   }
+        
 }
