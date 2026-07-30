@@ -1,94 +1,264 @@
-### Exercise 6: Scalar Documentation and Endpoint Metadata (LO 6.6)
+### Exercise 1: API Versioning and Deprecation Strategy
 
-**Context:** A potential integration partner opens your OpenAPI documentation page and finds endpoints listed with no descriptions, no response types, and no logical grouping. They email you asking what `POST /api/courses` returns on validation failure. The right answer is not to write a manual document—it is to decorate your API so Scalar automatically turns into a self-service integration guide.
+**Context:** Without explicit versioning, every database schema or payload contract change introduces a breaking change risk. Implementing URL-segment versioning with `Sunset` and `Deprecation` response headers shifts development into a scheduled lifecyle, drawing a firm boundary between reliable deployments and emergency incident troubleshooting calls.
 
 > [!NOTE]
-> **Step 1: Decorate CoursesController Actions**
+> **Step 1: Configure Versioning Services**
 > 
-> Open `Controllers/CoursesController.cs`. Add metadata attributes to your existing actions. The `[Tags("Courses")]` attribute belongs on the controller class level so that all course endpoints group together in Scalar:
+> Open `TmsApi.Api/Program.cs`. Below your existing service registrations (after `builder.Services.AddControllers()` and before `var app = builder.Build();`), add the versioning services:
 > 
 > ```csharp
+> using Asp.Versioning; // Add to the top of the file with your other usings
+> 
+> builder.Services.AddApiVersioning(options =>
+> {
+>     options.DefaultApiVersion = new ApiVersion(1, 0);
+>     options.AssumeDefaultVersionWhenUnspecified = true;
+>     options.ReportApiVersions = true;
+>     options.ApiVersionReader = new UrlSegmentApiVersionReader();
+> })
+> .AddApiExplorer(options =>
+> {
+>     options.GroupNameFormat = "'v'VVV";
+>     options.SubstituteApiVersionInUrl = true;
+> });
+> ```
+> 
+> **Core Versioning Configuration Actions Explained:**
+> * `DefaultApiVersion`: Establishes the fallback system version fallback parameter assigned when a consumer client omits versions.
+> * `AssumeDefaultVersionWhenUnspecified`: Controls whether unversioned endpoints (like `/api/courses`) are accepted natively. Leave enabled during system migrations.
+> * `ReportApiVersions`: Automatically injects an `api-supported-versions: 1.0` tracking metadata key header directly into all HTTP response payloads.
+> * `UrlSegmentApiVersionReader`: Forces the routing engine to parse target version routing identifiers directly out of URL patterns (`/api/v1/...`).
+> * `GroupNameFormat = "'v'VVV"` & `SubstituteApiVersionInUrl = true`: Instructs the Scalar discovery engine to map and generate `v1` and `v2` instances as completely separate interactive documentation files.
+
+> [!NOTE]
+> **Step 2: Create the Frozen V1 Controller**
+> 
+> The V1 implementation represents your legacy production contract—treat it as a frozen system dependency where fields are never renamed, dropped, or altered.
+> 
+> Create the file `TmsApi.Api/Controllers/V1/CoursesController.cs`:
+> ```csharp
+> using Asp.Versioning;
+> using Microsoft.AspNetCore.Mvc;
+> using Microsoft.EntityFrameworkCore;
+> 
+> namespace TmsApi.Api.Controllers.V1;
+> 
 > [ApiController]
-> [Route("api/courses")]
-> [Tags("Courses")]
-> [Produces("application/json")]
-> [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status500InternalServerError)]
-> public class CoursesController(
->     ICourseService courseService,
->     LinkGenerator linkGenerator) : ControllerBase
+> [Route("api/v{version:apiVersion}/courses")]
+> [ApiVersion("1.0")]
+> public class CoursesController(TmsDbContext context) : ControllerBase
 > {
 >     [HttpGet]
->     [ProducesResponseType(typeof(PagedResponse<CourseResponseDto>), StatusCodes.Status200OK)]
->     [EndpointSummary("List courses with pagination")]
->     [EndpointDescription("Returns a paginated, optionally filtered list of TMS courses. PageSize is capped at 50.")]
 >     public async Task<IActionResult> GetCourses(
->         [FromQuery] PagedRequest request, CancellationToken ct) { /* unchanged */ }
+>         [FromQuery] int page = 1,
+>         [FromQuery] int pageSize = 20,
+>         CancellationToken ct = default)
+>     {
+>         page = Math.Max(1, page);
+>         pageSize = Math.Clamp(pageSize, 1, 50);
 > 
->     [HttpGet("{id:int}", Name = nameof(GetCourseById))]
->     [ProducesResponseType(typeof(CourseDetailDto), StatusCodes.Status200OK)]
->     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
->     [EndpointSummary("Get a course by ID")]
->     [EndpointDescription("Returns course details with HATEOAS links. Returns 404 if the course does not exist.")]
->     public async Task<IActionResult> GetCourseById(int id, CancellationToken ct) { /* unchanged */ }
+>         var baseQuery = context.Courses.AsNoTracking();
+>         var totalCount = await baseQuery.CountAsync(ct);
 > 
->     [HttpPost]
->     [ProducesResponseType(typeof(CourseResponseDto), StatusCodes.Status201Created)]
->     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
->     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
->     [EndpointSummary("Create a new course")]
->     [EndpointDescription("Creates a course with a unique code. Returns 409 if the course code already exists.")]
->     public async Task<IActionResult> CreateCourse(
->         CreateCourseRequest request, CancellationToken ct) { /* unchanged */ }
+>         var items = await baseQuery
+>             .OrderBy(c => c.Title)
+>             .Skip((page - 1) * pageSize)
+>             .Take(pageSize)
+>             .Select(c => new
+>             {
+>                 c.Id,
+>                 c.Code,
+>                 c.Title,
+>                 c.MaxCapacity,
+>                 EnrollmentCount = c.Enrollments.Count
+>             })
+>             .ToListAsync(ct);
+> 
+>         var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
+> 
+>         return Ok(new
+>         {
+>             items,
+>             totalCount,
+>             page,
+>             pageSize,
+>             totalPages,
+>             hasNext = page < totalPages,
+>             hasPrevious = page > 1
+>         });
+>     }
 > }
 > ```
-> *Production API Habits Implemented:*
-> * `[Produces("application/json")]`: Explicitly declares the response content type so Scalar populates correct `Accept` and `Content-Type` headers in its interactive testing panels.
-> * Class-Level `ProducesResponseType`: Declares the catch-all `500 Internal Server Error` mapping once so every action inherits it automatically.
-> * Class-Level `[Tags]`: Organizes operations inside collapsible dashboard nodes cleanly without individual endpoint drift.
+> *Verification Check:* Execute `dotnet build` inside your environment terminal window. The application solution must compile flawlessly with no route generation warnings or namespace collisions.
+#### Critical Architecture Nuances
+* **Namespace Isolation:** Place V1 and V2 course controllers in different .NET namespaces so they remain two distinct controller types. The routing infrastructure relies on `[ApiVersion("1.0")]` vs `[ApiVersion("2.0")]` combined with the tokenized `v{version:apiVersion}` route parameters to resolve requests to the correct class type.
+* **Flexible Route Templates:** The `[Route("api/v{version:apiVersion}/courses")]` template uses the apiVersion route constraint registered by `AddApiVersioning`. Do not hard-code strings like `[Route("api/v1/courses")]` directly onto your classes; otherwise, every new iteration forces you to write redundant duplicate controllers for the same base resource.
+* **Catalog Compliance:** The list actions preserve the classic API contract for catalogs: datasets and paging metadata sit at the JSON root, and every row item object carries `id`, `code`, `title`, `maxCapacity`, and `enrollmentCount` to ensure front-end clients remain stable.
 
 > [!NOTE]
-> **Step 2: Decorate EnrollmentsController Actions**
+> **Step 3: Create the Enriched V2 Controller**
 > 
-> Open `Controllers/EnrollmentsController.cs` and apply matching documentation metadata decorators:
+> V2 introduces the enriched hypermedia envelope structure: rows live inside the `data` array, paging properties occupy the `meta` block, and discovery hints populate the `links` object.
 > 
+> Create `TmsApi.Api/Controllers/V2/CoursesController.cs`:
 > ```csharp
+> using Asp.Versioning;
+> using Microsoft.AspNetCore.Mvc;
+> using Microsoft.EntityFrameworkCore;
+> 
+> namespace TmsApi.Api.Controllers.V2;
+> 
 > [ApiController]
-> [Route("api/courses/{courseId:int}/enrollments")]
-> [Tags("Enrollments")]
-> [Produces("application/json")]
-> [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status500InternalServerError)]
-> public class EnrollmentsController(
->     ICourseService courseService,
->     IEnrollmentService enrollmentService) : ControllerBase
+> [Route("api/v{version:apiVersion}/courses")]
+> [ApiVersion("2.0")]
+> public class CoursesController(TmsDbContext context) : ControllerBase
 > {
->     [HttpGet(Name = "ListCourseEnrollments")]
->     [ProducesResponseType(typeof(IReadOnlyList<EnrollmentResponseDto>), StatusCodes.Status200OK)]
->     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
->     [EndpointSummary("List enrolments for a course")]
->     public async Task<IActionResult> GetEnrollments(int courseId, CancellationToken ct) { /* unchanged */ }
+>     [HttpGet]
+>     public async Task<IActionResult> GetCourses(
+>         [FromQuery] int page = 1,
+>         [FromQuery] int pageSize = 20,
+>         CancellationToken ct = default)
+>     {
+>         page = Math.Max(1, page);
+>         pageSize = Math.Clamp(pageSize, 1, 50);
 > 
->     [HttpGet("{id:int}", Name = nameof(GetEnrollment))]
->     [ProducesResponseType(typeof(EnrollmentResponseDto), StatusCodes.Status200OK)]
->     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
->     [EndpointSummary("Get one enrolment for a course")]
->     public async Task<IActionResult> GetEnrollment(int courseId, int id, CancellationToken ct) { /* unchanged */ }
+>         var baseQuery = context.Courses.AsNoTracking();
+>         var totalCount = await baseQuery.CountAsync(ct);
 > 
->     [HttpPost]
->     [ProducesResponseType(typeof(EnrollmentResponseDto), StatusCodes.Status201Created)]
->     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
->     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
->     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
->     [EndpointSummary("Enrol a student in a course")]
->     [EndpointDescription("Returns 404 if the course does not exist, 409 if the course has reached MaxCapacity.")]
->     public async Task<IActionResult> EnrollStudent(
->         int courseId, EnrollStudentRequest request, CancellationToken ct) { /* unchanged */ }
+>         var rows = await baseQuery
+>             .OrderBy(c => c.Title)
+>             .Skip((page - 1) * pageSize)
+>             .Take(pageSize)
+>             .Select(c => new
+>             {
+>                 c.Id,
+>                 c.Title,
+>                 c.Code,
+>                 c.MaxCapacity,
+>                 EnrollmentCount = c.Enrollments.Count
+>             })
+>             .ToListAsync(ct);
+> 
+>         var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
+>         var hasNext = page < totalPages;
+>         var hasPrevious = page > 1;
+> 
+>         return Ok(new
+>         {
+>             data = rows,
+>             meta = new
+>             {
+>                 totalCount,
+>                 page,
+>                 pageSize,
+>                 totalPages,
+>                 hasNext,
+>                 hasPrevious
+>             },
+>             links = new
+>             {
+>                 self = $"/api/v2/courses?page={page}&pageSize={pageSize}",
+>                 next = hasNext 
+>                     ? $"/api/v2/courses?page={page + 1}&pageSize={pageSize}" 
+>                     : (string?)null,
+>                 prev = hasPrevious 
+>                     ? $"/api/v2/courses?page={page - 1}&pageSize={pageSize}" 
+>                     : (string?)null,
+>                 enroll = "/api/v2/enrollments"
+>             }
+>         });
+>     }
 > }
 > ```
+> 
+> **Execution & Verification Loop:**
+> 1. Launch the API from your terminal window:
+>    ```bash
+>    dotnet run --project TmsApi.Api
+>    ```
+> 2. Open a separate terminal and issue concurrent testing scripts:
+>    ```bash
+>    curl -i https://localhost:5001/api/v1/courses
+>    curl -i https://localhost:5001/api/v2/courses
+>    ```
+> *Expected Verification State:*
+> * `/api/v1/courses` delivers a root object holding an `items` array plus root-level pagination fields.
+> * `/api/v2/courses` delivers an envelope grouping objects into distinct `data`, `meta`, and `links` objects.
+> * Both HTTP response headers must expose the global key: `api-supported-versions: 1.0, 2.0`.
+> 
+> *Troubleshooting Note:* An `AmbiguousMatchException` at startup means your endpoints share a namespace path; separate them into distinct V1/V2 folders. If V1 throws a `404 Not Found`, your variable constraints are mistyped or `SubstituteApiVersionInUrl = true` was omitted from your configuration block.
 
-#### Step 3: Visual Verification Checklist
-Navigate to `https://localhost:<port>/scalar/v1` and ensure the following interactive dashboard criteria match:
-1. **Collapsible Navigation Groups:** The left-hand panel distinctly breaks operations down into **Courses** and **Enrollments** tags.
-2. **Creation Schema Contract (`POST /api/courses`):** The summary displays *"Create a new course"*, exposing complete model formats for `201 Created` (`CourseResponseDto`), `400 Bad Request` (`ValidationProblemDetails`), and `409 Conflict` (`ProblemDetails`).
-3. **Detail Schema Contract (`GET /api/courses/{id}`):** The summary displays *"Get a course by ID"*, explicitly revealing the nested `links` array metadata inside the `CourseDetailDto` engine schema.
-4. **Live Execution Test:** Clicking **"Try It"** with an `id = 1` yields a valid json output containing valid, non-null hypermedia link references.
-5. **Complex Mapping Visibility:** The student enrollment request action successfully catalogs all 4 potential HTTP response codes (`201`, `400`, `404`, and `409`) to remove external integration ambiguity.
+> [!NOTE]
+> **Step 4: Mark V1 as Deprecated via HTTP Headers**
+> 
+> Industry-standard APIs leverage descriptive metadata headers directly in the protocol stream to notify consumers of timeline deprecations:
+> * `Deprecation: true`: Signals the version is officially deprecated (IETF draft).
+> * `Sunset: <RFC 7231 date>`: Denotes the explicit date the endpoint stops responding (RFC 8594).
+> * `Link: <url>; rel="successor-version"`: Points clients toward the migration destination path (RFC 5988).
+> 
+> Create a global middleware component at `TmsApi.Api/Middleware/V1DeprecationMiddleware.cs`:
+> ```csharp
+> namespace TmsApi.Api.Middleware;
+> 
+> public class V1DeprecationMiddleware(RequestDelegate next)
+> {
+>     private static readonly DateTimeOffset SunsetDate = 
+>         new(2026, 12, 31, 0, 0, 0, TimeSpan.Zero);
+> 
+>     public async Task InvokeAsync(HttpContext context)
+>     {
+>         context.Response.OnStarting(() =>
+>         {
+>             if (context.Request.Path.StartsWithSegments("/api/v1"))
+>             {
+>                 context.Response.Headers["Deprecation"] = "true";
+>                 context.Response.Headers["Sunset"] = SunsetDate.ToString("R");
+>                 context.Response.Headers["Link"] = 
+>                     $"<{context.Request.Scheme}://{context.Request.Host}/api/v2{context.Request.Path.Value?[7..]}>; rel=\"successor-version\"";
+>             }
+>             return Task.CompletedTask;
+>         });
+> 
+>         await next(context);
+>     }
+> }
+> ```
+> 
+> Register it inside `Program.cs` before mapping endpoint behaviors:
+> ```csharp
+> app.UseMiddleware<V1DeprecationMiddleware>();
+> ```
+> *Design Note: We choose a global middleware instead of isolated action attributes so that every V1 route inherits the retirement policy automatically. We leverage `Response.OnStarting` because it triggers at the latest possible junction before headers flush, allowing you to intercept payload states safely.*
+> 
+> **Header Inspection Verification:**
+> Execute your cURL verification scripts against both contract versions:
+> ```bash
+> curl -i https://localhost:5001/api/v1/courses
+> ```
+> *Expected V1 Response Headers:*
+> ```text
+> HTTP/1.1 200 OK
+> Content-Type: application/json
+> Deprecation: true
+> Sunset: Thu, 31 Dec 2026 00:00:00 GMT
+> Link: <https://localhost:5001/api/v2/courses>; rel="successor-version"
+> api-supported-versions: 1.0, 2.0
+> ```
+> ```bash
+> curl -i https://localhost:5001/api/v2/courses
+> ```
+> *Expected V2 Response Headers:* Confirm that the V2 response stream does **NOT** contain `Deprecation`, `Sunset`, or `Link` headers. If they leak into V2, fix the path routing check inside your `StartsWithSegments("/api/v1")` middleware logic.
+
+> [!NOTE]
+> **Step 5: Write a One-Page Versioning Policy**
+> 
+> Create a document named `docs/api-versioning-policy.md` inside your repository. Write a concise, one-page guide covering these five operational items:
+> 
+> 1. **Breaking Changes Definitions:** Removing fields, renaming parameters, changing HTTP status codes, tightening model data annotations, or altering default sorting behavior.
+> 2. **Additive (Non-Breaking) Changes:** Adding optional payload fields, creating new endpoint routes, or exposing optional query tokens.
+> 3. **Sunset Windows:** The minimum timeline version streams stay active after a successor release (e.g., a minimum commitment of 6 months).
+> 4. **Communication Pipelines:** Day-one protocol header stamps (`Deprecation`/`Sunset`/`Link`), unified repository CHANGELOG tracking entries, targeted down-stream developer notification emails, and calendar invite placeholders for final version turn-offs.
+> 5. **Version Skipping Rules:** Confirming that skipping versions (e.g., migrating directly from V1 to V3) is fully supported without forcing step-by-step intermediate upgrades.
+> 
+> *Policy Target Check:* A peer teammate must be able to parse this file in under three minutes and instantly categorize whether a proposed schema update is breaking or additive. Keep it short, direct, and completely free of text decoration.
