@@ -117,5 +117,11 @@ app.MapGet("/api/assessments/results", () => Results.Ok(new
 //     throw new TmsDatabaseException("Simulated database failure for ProblemDetails testing");
 // });
 
+if (app.Environment.IsDevelopment())
+{
+    using var scope = app.Services.CreateScope();
+    var context = scope.ServiceProvider.GetRequiredService<TmsDbContext>();
+    await DataSeeder.SeedAsync(context);
+}
 app.Run();
 
