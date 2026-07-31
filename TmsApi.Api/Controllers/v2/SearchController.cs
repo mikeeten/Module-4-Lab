@@ -4,7 +4,7 @@ using Microsoft.AspNetCore.RateLimiting;
 namespace TmsApi.Api.Controllers.V2;
 
 [ApiController]
-[Route("api/v2/courses")]
+[Route("api/v{version:apiVersion}/courses")]
 public class CoursesController2 : ControllerBase
 {
     [HttpGet("search")]
