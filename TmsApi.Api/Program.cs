@@ -15,12 +15,16 @@ using TmsApi.Api.RateLimiting;
 using Microsoft.Extensions.Caching.Hybrid;
 using TmsApi.Infrastructure.caching;
 using Microsoft.AspNetCore.Mvc.ApiExplorer;
+using System.Threading.Channels;
+using TmsApi.Infrastructure.Transcripts;
+using TmsApi.Application.Transcripts;
 // using Asp.Versioning;
 using TmsApi.Api.ExceptionHandlers;
 using TmsApi.Application.Behaviors;
 using TmsApi.Application.Enrollments.Commands;
 using FluentValidation;
 using MediatR;
+using TmsApi.Infrastructure.Workers;
 
 
 
@@ -53,6 +57,16 @@ builder.Services.AddOptions<PaymentOptions>()
 
 builder.Services.AddScoped<ICourseService, CourseService>();
 builder.Services.AddScoped<IEnrollmentService, EnrollmentService>();
+
+builder.Services.AddSingleton<ITranscriptStatusStore, InMemoryTranscriptStatusStore>();
+
+builder.Services.AddSingleton(Channel.CreateBounded<TranscriptRequest>(
+    new BoundedChannelOptions(100)
+    {
+        FullMode = BoundedChannelFullMode.Wait
+    }));
+
+builder.Services.AddHostedService<TranscriptWorker>();
 
 builder.Services.AddHybridCache(options =>
 {
