@@ -1,6 +1,6 @@
 using System.Diagnostics;
 
-namespace TmsApi;
+namespace TmsApi.Api.Middlewares;
 
 public class RequestLoggingMiddleware
 {
