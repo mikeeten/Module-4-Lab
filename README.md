@@ -1,207 +1,223 @@
-### Exercise 3: HybridCache with Observable Stampede Protection (LO 7.2)
+### Exercise 4: Tier-Aware Rate Limiting (LO 7.3)
 
-**Context:** High-throughput read endpoints (such as "Popular Courses") suffer from resource degradation when hundreds of concurrent requests trigger identical database queries simultaneously. To mitigate cache stampedes and ensure optimal application performance, you will implement the new .NET `HybridCache` architecture. This pattern guarantees atomic refetching (cache locks), tag-based invalidation, and explicit telemetry to verify your caching layer operations transparently in production.
+**Context:** A misconfigured script at one training centre is sending 100 requests per second to the course search endpoint. Yesterday’s outage report blamed it for 5 seconds of latency for every user. The fix is partitioned rate limiting: every API key gets its own bucket, paid integration partners get a higher tier, and the expensive transcript endpoint gets a separate concurrency limit (not just per-second, but “how many transcripts can run at the same time”). You will build this end-to-end.
 
 > [!NOTE]
-> **Step 1: Register HybridCache Services**
+> **Step 1: Decide What Counts as “The Caller”**
 > 
-> Open `TmsApi.Api/Program.cs`. Add the unified caching framework and establish default time-to-live (TTL) thresholds for both L1 (local in-memory memory blocks) and L2 (distributed layers):
+> Real APIs do not partition by IP—corporate NATs put thousands of users behind one IP. Real APIs partition by API key (or, after M12 lands, JWT subject). For this lab, accept an `X-Api-Key` header and a tier inferred from a small lookup table:
 > 
 > ```csharp
-> builder.Services.AddHybridCache(options =>
+> // TmsApi.Api/RateLimiting/ApiKeyTier.cs
+> namespace TmsApi.Api.RateLimiting;
+> 
+> public enum ApiKeyTier { Anonymous, Free, Paid }
+> 
+> public static class ApiKeyResolver
 > {
->     options.DefaultEntryOptions = new HybridCacheEntryOptions
+>     private static readonly Dictionary<string, ApiKeyTier> Keys =
+>         new(StringComparer.Ordinal)
+>         {
+>             ["tms-free-demo-001"] = ApiKeyTier.Free,
+>             ["tms-paid-001"] = ApiKeyTier.Paid
+>         };
+> 
+>     public static (string PartitionKey, ApiKeyTier Tier) Resolve(HttpContext ctx)
 >     {
->         Expiration = TimeSpan.FromMinutes(10),
->         LocalCacheExpiration = TimeSpan.FromMinutes(2)
+>         var key = ctx.Request.Headers["X-Api-Key"].ToString();
+>         if (string.IsNullOrEmpty(key))
+>             return (ctx.Connection.RemoteIpAddress?.ToString() ?? "anonymous", ApiKeyTier.Anonymous);
+> 
+>         return Keys.TryGetValue(key, out var tier)
+>             ? (key, tier)
+>             : (key, ApiKeyTier.Anonymous);
+>     }
+> }
+> ```
+> *Design Note: In M12 you will replace this lookup with real authentication. For M7 the goal is to teach partitioning—the mechanism is identical whether the partition key comes from a header, a JWT, or a tenant id pulled from a database.*
+
+> [!NOTE]
+> **Step 2: Configure Tier-Aware Token Bucket as the Default Policy**
+> 
+> Open `TmsApi.Api/Program.cs` and configure your rate limiting rules:
+> 
+> ```csharp
+> using System.Threading.RateLimiting;
+> using Microsoft.AspNetCore.Mvc;
+> using Microsoft.AspNetCore.RateLimiting;
+> using TmsApi.Api.RateLimiting;
+> 
+> builder.Services.AddRateLimiter(options =>
+> {
+>     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+>     {
+>         var (partitionKey, tier) = ApiKeyResolver.Resolve(httpContext);
+>         return tier switch
+>         {
+>             ApiKeyTier.Paid => RateLimitPartition.GetTokenBucketLimiter(
+>                 partitionKey: $"paid:{partitionKey}",
+>                 factory: _ => new TokenBucketRateLimiterOptions
+>                 {
+>                     TokenLimit = 200,
+>                     TokensPerPeriod = 100,
+>                     ReplenishmentPeriod = TimeSpan.FromSeconds(10),
+>                     QueueLimit = 0,
+>                     AutoReplenishment = true
+>                 }),
+>             ApiKeyTier.Free => RateLimitPartition.GetTokenBucketLimiter(
+>                 partitionKey: $"free:{partitionKey}",
+>                 factory: _ => new TokenBucketRateLimiterOptions
+>                 {
+>                     TokenLimit = 30,
+>                     TokensPerPeriod = 10,
+>                     ReplenishmentPeriod = TimeSpan.FromSeconds(10),
+>                     QueueLimit = 0,
+>                     AutoReplenishment = true
+>                 }),
+>             _ => RateLimitPartition.GetTokenBucketLimiter(
+>                 partitionKey: $"anon:{partitionKey}",
+>                 factory: _ => new TokenBucketRateLimiterOptions
+>                 {
+>                     TokenLimit = 10,
+>                     TokensPerPeriod = 5,
+>                     ReplenishmentPeriod = TimeSpan.FromSeconds(10),
+>                     QueueLimit = 0,
+>                     AutoReplenishment = true
+>                 })
+>         };
+>     });
+> 
+>     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+>     options.OnRejected = async (context, ct) =>
+>     {
+>         var retryAfter = "10";
+>         if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var ts))
+>             retryAfter = ((int)ts.TotalSeconds).ToString();
+>             
+>         context.HttpContext.Response.Headers.RetryAfter = retryAfter;
+>         context.HttpContext.Response.ContentType = "application/problem+json";
+>         
+>         await context.HttpContext.Response.WriteAsJsonAsync(new ProblemDetails
+>         {
+>             Title = "Rate limit exceeded",
+>             Detail = $"Too many requests. Retry after {retryAfter} seconds.",
+>             Status = StatusCodes.Status429TooManyRequests,
+>             Type = "https://tms.local/errors/rate_limit_exceeded"
+>         }, ct);
 >     };
 > });
 > ```
-> *Production Topology Architecture:* During local laboratory evaluation, the system falls back onto an in-memory L2 simulator. When moving toward multi-node production clusters, configure a Redis-backed token cache directly *before* initializing the handler wrapper:
+> *Production API Habits Implemented:*
+> 1. **Per-Caller Partition:** Heavy traffic spikes from one isolated client cannot starve or degrade neighboring tenants.
+> 2. **Tier-Aware Policies:** Paid accounts receive elevated token windows automatically without bloating domain logic handlers.
+> 3. **Dynamic Lease Metadata:** Injects precise `Retry-After` timestamp periods derived straight from the active bucket state instead of guessing with magic values.
+> 
+> **Middleware Registration:** Wire the rate limiter component inside `Program.cs` right after your routing layer:
 > ```csharp
-> // Production-Only Topology: Leave commented out during development
-> // builder.Services.AddStackExchangeRedisCache(options =>
-> // {
-> //     options.Configuration = builder.Configuration.GetConnectionString("Redis");
-> //     options.InstanceName = "tms:";
-> // });
-> // builder.Services.AddHybridCache();
+> app.UseRateLimiter();
 > ```
-> *Note on Keyspace Stuttering:* Always include a trailing separator tag (`"tms:"`) inside your production instance configurations. This separates multiple services sharing a Redis instance (e.g., `tms:course:CSE-101` vs `billing:course:CSE-101`), allowing infrastructure administrators to evaluate cluster health safely via command-line tools.
 
 > [!NOTE]
-> **Step 2: Pick an Evolution-Safe Cache Key Strategy**
+> **Step 2b: Minimal Transcript Route for Session 2 (Stub Before Exercise 5)**
 > 
-> Modifying serialization DTO schemas without flushing matching keys causes serialization crashes when server nodes attempt to parse outdated cached payloads. Preempt this failure mode by appending schema versioning tags to your string keys.
+> Exercise 5 replaces this with the real 202 Accepted + status URL + worker. For Session 2 you still need a real HTTP surface so the concurrency limiter has something to measure.
 > 
-> Create `TmsApi.Infrastructure/Caching/CacheKeys.cs`:
+> Add a versioned controller action (match your API versioning setup from Session 1. For example `TranscriptsController` under `api/v{version:apiVersion}` or a fixed `api/v2/transcripts` if that is how you routed it) with:
 > ```csharp
-> namespace TmsApi.Infrastructure.Caching;
-> 
-> public static class CacheKeys
+> [ApiController]
+> [Route("api/v2/transcripts")]
+> public class TranscriptsController : ControllerBase
 > {
->     private const string SchemaVersion = "v2";
->     
->     public static string Course(string code) => $"{SchemaVersion}:course:{code}";
->     public static string CoursesAll => $"{SchemaVersion}:courses:all";
->     
->     public const string CoursesTag = "courses";
-> }
-> ```
-> *Design Note: When changing entity properties or payload shapes, increment the constant to `"v3"`. Outdated structures instantly become unreachable across all instances, preventing runtime degradation without manual cache flushing scripts.*
-
-> [!NOTE]
-> **Step 3: Create a Cached Course Service with Hit/Miss Observability**
-> 
-> Real-world enterprise operations require explicit telemetry tracking to guarantee system performance. Create an observable caching provider utilizing state tuple tracking to minimize closure allocations.
-> 
-> Create `TmsApi.Infrastructure/Services/CachedCourseService.cs`:
-> ```csharp
-> using Microsoft.Extensions.Caching.Hybrid;
-> using Microsoft.Extensions.Logging;
-> using TmsApi.Application.DTOs;
-> using TmsApi.Application.Interfaces;
-> using TmsApi.Infrastructure.Caching;
-> 
-> namespace TmsApi.Infrastructure.Services;
-> 
-> public class CachedCourseService(
->     HybridCache cache,
->     ICourseRepository repo,
->     ILogger<CachedCourseService> logger)
->     : ICachedCourseService
-> {
->     public async Task<CourseDto> GetCourseAsync(string code, CancellationToken ct)
+>     [HttpPost]
+>     [EnableRateLimiting("transcripts")]
+>     public IActionResult RequestTranscript([FromBody] object? _)
 >     {
->         var key = CacheKeys.Course(code);
->         var dbHit = false;
-> 
->         var dto = await cache.GetOrCreateAsync(
->             key,
->             (repo, code),
->             async (state, token) =>
->             {
->                 dbHit = true;
->                 logger.LogInformation("Cache MISS for {Key} fetching from DB", key);
->                 
->                 var course = await state.repo.GetByCodeAsync(state.code, token)
->                     ?? throw new NotFoundException(\$"Course {state.code} not found.");
->                     
->                 return new CourseDto(
->                     course.Id, course.Title, course.Code,
->                     course.MaxCapacity, course.Enrollments.Count);
->             },
->             tags: [CacheKeys.CoursesTag],
->             cancellationToken: ct);
-> 
->         if (!dbHit)
->             logger.LogInformation("Cache HIT for {Key}", key);
-> 
->         return dto;
->     }
-> 
->     public async Task<List<CourseDto>> GetAllCoursesAsync(CancellationToken ct)
->     {
->         var key = CacheKeys.CoursesAll;
->         var dbHit = false;
-> 
->         var list = await cache.GetOrCreateAsync(
->             key,
->             repo,
->             async (state, token) =>
->             {
->                 dbHit = true;
->                 logger.LogInformation("Cache MISS for {Key} fetching from DB", key);
->                 
->                 var courses = await state.GetAllAsync(token);
->                 return courses.Select(c => new CourseDto(
->                     c.Id, c.Title, c.Code,
->                     c.MaxCapacity, c.Enrollments.Count)).ToList();
->             },
->             tags: [CacheKeys.CoursesTag],
->             cancellationToken: ct);
-> 
->         if (!dbHit)
->             logger.LogInformation("Cache HIT for {Key}", key);
-> 
->         return list;
->     }
-> 
->     public async Task InvalidateCourseCacheAsync(CancellationToken ct)
->     {
->         logger.LogInformation("Invalidating cache tag {Tag}", CacheKeys.CoursesTag);
->         await cache.RemoveByTagAsync(CacheKeys.CoursesTag, ct);
+>         // Stub: Exercise 5 swaps this for enqueue + 202 + Location.
+>         return Ok();
 >     }
 > }
 > ```
-> *Core Optimization Mechanics:*
-> * **Tuple State Passing:** State wrappers (e.g., `(repo, code)`) are explicitly passed directly into the factory delegate. This avoids allocating a new memory closure allocation per query on hot execution paths.
-> * **Observability Flags:** Because `HybridCache` omits public hit/miss status APIs natively, tracking a boolean flag inside the delegate factory function provides clean, zero-overhead diagnostic logs.
+> *Note: Adjust the route template to match your project directory layout. The attribute `[EnableRateLimiting("transcripts")]` must be present before running your Step 6 burst tests.*
 
 > [!NOTE]
-> **Step 4: Register Caching Dependencies**
+> **Step 3: Add a Concurrency Limiter for the Expensive Endpoint**
 > 
-> Register your cached proxy implementation as a scoped unit-of-work instance within `Program.cs`:
-> ```csharp
-> builder.Services.AddScoped<ICachedCourseService, CachedCourseService>();
-> ```
-
-> [!NOTE]
-> **Step 5: Integrate Proxies into Queries**
-> 
-> Update your internal MediatR query handlers or reporting services to query `ICachedCourseService` directly instead of targeting your raw database repositories.
-
-> [!NOTE]
-> **Step 6: Enforce Invalidation on Writes**
-> 
-> To prevent read paths from serving stale states, every command handler executing an insertion, update, or deletion must immediately fire cache tag invalidation tasks:
+> The transcript endpoint runs a 5–15 second background job per call. Token Bucket limits how often you can request but not how many can run at once. If 30 requests trigger 30 simultaneous transcript builds, the database connection pool dies. The right tool is a concurrency limiter, separately attached to the transcript route:
 > 
 > ```csharp
-> public class UpdateCourseHandler(
->     ICourseRepository repo,
->     ICachedCourseService cachedService)
->     : IRequestHandler<UpdateCourseCommand, bool>
+> builder.Services.AddRateLimiter(options =>
 > {
->     public async Task<bool> Handle(UpdateCourseCommand command, CancellationToken ct)
+>     // ... GlobalLimiter from Step 2 stays as-is ...
+>     options.AddConcurrencyLimiter("transcripts", opt =>
 >     {
->         await repo.UpdateAsync(command, ct);
->         await cachedService.InvalidateCourseCacheAsync(ct);
->         return true;
->     }
+>         opt.PermitLimit = 5; // 5 in-flight transcripts maximum
+>         opt.QueueLimit = 20; // queue up to 20 more
+>         opt.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+>     });
+> });
+> ```
+> *Note: Attaching the named policy to the transcript controller means both the global tier policy and the named concurrency policy apply simultaneously.*
+
+> [!NOTE]
+> **Step 4: Exempt System Health Checks**
+> 
+> A common mistake: rate limit `/health` and watch your network load balancer mark the microservice completely unhealthy under load spikes. Disable the rate engine for known pipeline infrastructure endpoints:
+> ```csharp
+> app.MapHealthChecks("/health/live").DisableRateLimiting();
+> app.MapHealthChecks("/health/ready").DisableRateLimiting();
+> ```
+> *(The health check endpoints themselves are added in Exercise 9. For now, just remember the execution order pattern).*
+
+> [!NOTE]
+> **Step 5: Apply the Search-Only Token Policy Where Appropriate**
+> 
+> For routes that need a tighter cap than the global tier (e.g., a fuzzy search that hits an expensive external index), keep a named policy and add it explicitly inside your builder options:
+> ```csharp
+> options.AddTokenBucketLimiter("search", opt =>
+> {
+>     opt.TokenLimit = 10;
+>     opt.TokensPerPeriod = 5;
+>     opt.ReplenishmentPeriod = TimeSpan.FromSeconds(10);
+>     opt.QueueLimit = 2;
+> });
+> ```
+> Attach it to your target search handler methods:
+> ```csharp
+> [HttpGet("search")]
+> [EnableRateLimiting("search")]
+> public async Task<IActionResult> SearchCourses([FromQuery] string? term, CancellationToken ct)
+> {
+>     var results = await mediator.Send(new SearchCoursesQuery(term), ct);
+>     return Ok(results);
 > }
 > ```
 
-#### Step 7: Stampede Protection Logging Verification
-Initialize your application and simulate a sudden, multi-threaded traffic spike using parallel terminal loops.
+#### Step 6: Test Multi-Tier Policy Layers
 
-**Execution via PowerShell Terminal Loop:**
+Run the API. Test the anonymous tier first (omitting headers) using a parallel loop:
+
+**Anonymous Tier Evaluation Loop (PowerShell):**
 ```powershell
-1..50 | ForEach-Object -Parallel {
-    Invoke-RestMethod https://localhost:5001/api/v2/courses | Out-Null
-} -ThrottleLimit 50
+1..15 | ForEach-Object {
+    \$r = Invoke-WebRequest https://localhost:5001/api/v2/courses -SkipHttpErrorCheck
+    "\$_ : \$(\$r.StatusCode) Retry-After=\$(\$r.Headers.'Retry-After')"
+}
 ```
 
-**Diagnostic Telemetry Analysis:**
-Filter your application log streams to confirm that the `HybridCache` locks successfully blocked parallel execution traps:
-```text
-# Log Analysis Output Checklist:
-Cache MISS for v2:courses:all fetching from DB  --> (Exactly 1 statement)
-Cache HIT for v2:courses:all                     --> (Exactly 49 statements)
+**Paid Tier Evaluation Loop (PowerShell):**
+```powershell
+1..15 | ForEach-Object {
+    \$r = Invoke-WebRequest https://localhost:5001/api/v2/courses `
+      -Headers @{ "X-Api-Key" = "tms-paid-001" } -SkipHttpErrorCheck
+    "\$_ : \$(\$r.StatusCode)"
+}
 ```
-*Verification Check:* If multiple cache miss messages print simultaneously, stampede locking failed (likely due to using an unsafe `GetAsync` manually followed by a distinct `SetAsync` block instead of calling `GetOrCreateAsync`). Your EF Core database log must reflect exactly one SQL `SELECT` transaction across all 50 parallel requests.
 
-#### Step 8: Verify Tag Invalidation Cycles
-Fire a data modification command to check real-time pipeline invalidation behavior:
-```bash
-curl -X PUT https://localhost:5001/api/v2/courses/1 \
-  -H "Content-Type: application/json" \
-  -d '{"title": "Updated title"}'
+**Concurrency Limiter Evaluation Loop (PowerShell):**
+```powershell
+1..30 | ForEach-Object -Parallel {
+    Invoke-WebRequest https://localhost:5001/api/v2/transcripts `
+      -Method POST -Body '{"studentId":1}' -ContentType 'application/json' `
+      -SkipHttpErrorCheck | Out-Null
+} -ThrottleLimit 30
 ```
-Your logging provider must immediately print out the invalidation event:
-```text
-Invalidating cache tag courses
-```
-*Expected Lifecycle Result Summary:*
-* **Cold Caching Baseline:** 50 multi-threaded calls $\rightarrow$ Exactly 1 DB call, 1 `MISS` telemetry log, 49 `HIT` telemetry logs.
-* **Warm Caching Baseline:** 50 multi-threaded calls $\rightarrow$ 0 DB queries, 50 `HIT` telemetry logs.
-* **Post-Invalidation Execution:** The subsequent request produces exactly 1 new `MISS`, immediately followed by matching `HIT` parameters.
