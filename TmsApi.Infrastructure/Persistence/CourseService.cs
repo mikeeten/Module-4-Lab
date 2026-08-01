@@ -114,5 +114,4 @@ public class CourseService(TmsDbContext context, ILogger<CourseService> logger) 
         .Include(c => c.Enrollments)
         .ToListAsync(ct);
    }
-        
 }
