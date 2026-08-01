@@ -24,7 +24,8 @@ using TmsApi.Application.Behaviors;
 using TmsApi.Application.Enrollments.Commands;
 using FluentValidation;
 using MediatR;
-using TmsApi.Infrastructure.Workers;
+using TmsApi.Api.Workers;
+using TmsApi.Api.Hubs;
 
 
 
@@ -157,7 +158,19 @@ builder.Services.AddRateLimiter(options =>
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
 });
 
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("AllowAll", policy =>
+    {
+        policy.AllowAnyOrigin()
+              .AllowAnyHeader()
+              .AllowAnyMethod();
+    });
+});
+
 builder.Services.AddControllers();
+
+builder.Services.AddSignalR();
 
 builder.Services.AddProblemDetails();
 
@@ -230,6 +243,7 @@ else
 app.UseExceptionHandler("/api/error");
 app.UseStatusCodePages();
 app.UseRouting();
+app.UseCors("AllowAll");   // must be before MapHub
 app.UseAuthentication(); // establish identity
 
 // Enable rate limiting middleware
@@ -238,6 +252,10 @@ app.UseRateLimiter();
 app.UseAuthorization(); // enforce policies
 
 app.MapControllers();
+app.MapHub<TmsHub>("/hubs/tms")
+   .AllowAnonymous()
+   .DisableRateLimiting();
+app.UseStaticFiles();
 
 // Exempt health checks
 app.MapHealthChecks("/health/live").DisableRateLimiting();
