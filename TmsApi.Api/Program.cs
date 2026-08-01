@@ -26,6 +26,11 @@ using FluentValidation;
 using MediatR;
 using TmsApi.Api.Workers;
 using TmsApi.Api.Hubs;
+using Polly;
+using Polly.CircuitBreaker;
+using Polly.Retry;
+using Polly.Timeout;
+using TmsApi.Infrastructure.ExternalServices;
 
 
 
@@ -96,6 +101,53 @@ builder.Services.AddVersionedApiExplorer(options =>
 });
 builder.Services.AddHealthChecks();
 
+builder.Services.AddResiliencePipeline("certificate-api", pipeline =>
+{
+    pipeline
+        // Outer: hard timeout
+        .AddTimeout(TimeSpan.FromSeconds(5))
+
+        // Middle: circuit breaker
+        .AddCircuitBreaker(new CircuitBreakerStrategyOptions
+        {
+            FailureRatio = 0.5,
+            MinimumThroughput = 10,
+            SamplingDuration = TimeSpan.FromSeconds(30),
+            BreakDuration = TimeSpan.FromSeconds(15),
+            ShouldHandle = new PredicateBuilder()
+                .Handle<HttpRequestException>()
+                .Handle<TimeoutRejectedException>(),
+            OnOpened = args =>
+            {
+                Console.WriteLine("Circuit OPENED stopping requests to certificate service");
+                return ValueTask.CompletedTask;
+            },
+            OnClosed = args =>
+            {
+                Console.WriteLine("Circuit CLOSED certificate service recovered");
+                return ValueTask.CompletedTask;
+            }
+        })
+
+        // Inner: retry with jitter
+        .AddRetry(new RetryStrategyOptions
+        {
+            MaxRetryAttempts = 3,
+            Delay = TimeSpan.FromMilliseconds(500),
+            BackoffType = DelayBackoffType.Exponential,
+            UseJitter = true,
+            ShouldHandle = new PredicateBuilder()
+                .Handle<HttpRequestException>()
+                .Handle<TimeoutRejectedException>(),
+            OnRetry = args =>
+            {
+                Console.WriteLine(
+                    $"Retry #{args.AttemptNumber} after {args.RetryDelay.TotalMilliseconds:F0}ms ({args.Outcome.Exception?.GetType().Name})");
+                return ValueTask.CompletedTask;
+            }
+        });
+});
+
 builder.Services.AddRateLimiter(options =>
 {
     // Global tier-aware token bucket limiter
@@ -156,6 +208,13 @@ builder.Services.AddRateLimiter(options =>
     });
 
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+});
+
+builder.Services.AddHttpClient<ICertificateService, CertificateService>((sp, client) =>
+{
+    var baseUrl = sp.GetRequiredService<IConfiguration>().GetValue<string>("TmsApi:PublicBaseUrl")
+        ?? "https://localhost:5003"; // adjust to your Kestrel port
+    client.BaseAddress = new Uri(baseUrl);
 });
 
 builder.Services.AddCors(options =>
@@ -260,6 +319,35 @@ app.UseStaticFiles();
 // Exempt health checks
 app.MapHealthChecks("/health/live").DisableRateLimiting();
 app.MapHealthChecks("/health/ready").DisableRateLimiting();
+
+// --- Lab-only fake certificate service ---
+var attempts = 0;
+
+app.MapPost("/fake/certificates", async () =>
+{
+    var n = Interlocked.Increment(ref attempts);
+
+    if (n % 7 == 0)
+    {
+        // Hang: downstream accepts but never responds
+        await Task.Delay(TimeSpan.FromSeconds(20));
+        return Results.Ok(new { Status = "issued", Attempt = n });
+    }
+
+    if (n % 3 != 0)
+    {
+        // Transient: 503 Service Unavailable
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    }
+
+    if (n % 11 == 0)
+    {
+        // Non-transient: 400 (validation failed)
+        return Results.BadRequest(new { error = "validation_failed" });
+    }
+
+    return Results.Ok(new { Status = "issued", Attempt = n });
+}).WithTags("lab-fixtures");
 
 app.MapGet("/api/assessments/results", () => Results.Ok(new
 {
