@@ -1,182 +1,186 @@
-### Exercise 6: SignalR with Groups, Reconnect, and Backplane Awareness (LO 7.5)
+### Exercise 7: Data Shaping and HATEOAS with Whitelist Security (LO 7.8)
 
-**Context:** When a student’s transcript is ready, their dashboard should update without polling. The naive answer “broadcast to everyone, the client filters” leaks information and burns bandwidth. The interview-correct answer uses groups, a strongly-typed hub, and automatic reconnection on the client. Authorization will land in M12; until then, students join their own group on connect using the student ID they pass on the query string. You will build that, plus understand what you would change to scale to two pods.
+**Context:** Instructors at training centres use tablets on slow 3G connections. The course listing endpoint returns 20 fields per course. For the roster dropdown picker, they only need `id` and `title`. Downloading the rest is wasted bandwidth, slow UX, and most importantly, a chance to leak fields that should never have left the database. You will implement Data Shaping with a field whitelist so that the day someone adds a `Course.InternalNotes` property, no client can ever request it. HATEOAS links go on top, scoped honestly: `self`, `next`, `prev`, plus exactly one action link.
+
+#### The Security Boundary: Read Before Coding
+Reflection-based shaping is dangerous if you ever point it at an EF entity. A `Student` entity may legitimately carry `PasswordHash`, `EmailVerificationToken`, or `InternalNotes` fields used internally that must never appear in an API response. The two non-negotiable rules:
+1. **Shape DTOs Only:** Never call `ShapeData` on `Course`, `Student`, or any EF entity directly. Shape `CourseDto`, `StudentDto`, etc., types that already exclude internal fields by design.
+2. **Whitelist the Field Names:** Even on a DTO, a typo (`?fields=isAdmin`) should return a `400 Bad Request`, not silently include `IsAdmin = false`. Maintain a static `HashSet<string>` per DTO of “what callers may request.”
+
+If you forget either rule, Data Shaping is a CVE waiting to happen. With both rules, it is a clean and useful feature.
 
 > [!NOTE]
-> **Step 1: Define the Hub Client Interface**
+> **Step 1: Add the Shaping Utility with a Per-DTO Whitelist**
 > 
-> Create `TmsApi.Application/Hubs/ITmsHubClient.cs`:
+> Create `TmsApi.Application/Utilities/DataShaper.cs`:
 > ```csharp
-> namespace TmsApi.Application.Hubs;
+> using System.Reflection;
 > 
-> public interface ITmsHubClient
+> namespace TmsApi.Application.Utilities;
+> 
+> public static class DataShaper
 > {
->    Task ReceiveTranscriptReady(string reportId, string downloadUrl);
->    Task ReceiveCourseUpdate(string courseCode, string message);
->    Task ReceiveGradePosted(string courseCode, int studentId, decimal grade);
+>    public static IEnumerable<Dictionary<string, object?>> ShapeData<T>(
+>        this IEnumerable<T> source,
+>        string? fields,
+>        ISet<string> allowedFields)
+>    {
+>        var properties = typeof(T)
+>            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+>            .Where(p => allowedFields.Contains(p.Name, StringComparer.OrdinalIgnoreCase))
+>            .ToList();
+> 
+>        if (string.IsNullOrWhiteSpace(fields))
+>            return source.Select(e => properties.ToDictionary(
+>                p => p.Name, p => p.GetValue(e)));
+> 
+>        var requested = fields
+>            .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+>            .ToList();
+> 
+>        var unknown = requested
+>            .Where(f => !allowedFields.Contains(f, StringComparer.OrdinalIgnoreCase))
+>            .ToList();
+> 
+>        if (unknown.Count > 0)
+>            throw new BadRequestException(
+>                \$"Unknown field(s): {string.Join(", ", unknown)}. " +
+>                \$"Allowed fields: {string.Join(", ", allowedFields)}.");
+> 
+>        var picked = properties
+>            .Where(p => requested.Contains(p.Name, StringComparer.OrdinalIgnoreCase))
+>            .ToList();
+> 
+>        return source.Select(e => picked.ToDictionary(
+>            p => p.Name, p => p.GetValue(e)));
+>    }
 > }
 > ```
+> *Design Note: The `allowedFields` set is an explicit input rather than being dynamically derived from reflection on the fly. This stops future refactors from silently widening the API exposure interface. Returning a `Dictionary<string, object?>` per item allows `System.Text.Json` to produce cleanly named JSON properties without dynamic serialization performance costs.*
 
 > [!NOTE]
-> **Step 2: Create the Hub with Student Auto-Join**
+> **Step 2: Define the Whitelist Next to the DTO**
 > 
-> Create `TmsApi.Api/Hubs/TmsHub.cs`. The hub auto-joins the student to their own group on connect (using `studentId` from the connection query string), and exposes explicit join/leave actions for course-level groups:
-> 
+> Add to wherever `CourseDto` lives, for example, `TmsApi.Application/DTOs/CourseDto.cs`:
 > ```csharp
-> using Microsoft.AspNetCore.SignalR;
-> using TmsApi.Application.Hubs;
+> namespace TmsApi.Application.DTOs;
 > 
-> namespace TmsApi.Api.Hubs;
+> public record CourseDto(
+>    int Id,
+>    string Code,
+>    string Title,
+>    int MaxCapacity,
+>    int EnrollmentCount);
 > 
-> public class TmsHub : Hub<ITmsHubClient>
+> public static class CourseDtoFields
 > {
->    public override async Task OnConnectedAsync()
+>    public static readonly HashSet<string> Allowed = new(StringComparer.OrdinalIgnoreCase)
 >    {
->        var studentId = Context.GetHttpContext()?.Request.Query["studentId"].ToString();
->        if (!string.IsNullOrWhiteSpace(studentId))
+>        nameof(CourseDto.Id),
+>        nameof(CourseDto.Code),
+>        nameof(CourseDto.Title),
+>        nameof(CourseDto.MaxCapacity),
+>        nameof(CourseDto.EnrollmentCount)
+>    };
+> }
+> ```
+> *Design Note: Using `nameof(...)` makes the whitelist completely refactor-safe. If you rename a property, the compiler prompts an update; if you remove a field, a compilation error ensures it is removed from the whitelist.*
+
+> [!NOTE]
+> **Step 3: JsonIgnore Fields That Must Never Escape**
+> 
+> For any DTO wrapping sensitive concepts, mark fields you never want serialized even if shaping logic is inadvertently bypassed:
+> ```csharp
+> using System.Text.Json.Serialization;
+> 
+> public record StudentDto(int Id, string FullName, string Email)
+> {
+>    [JsonIgnore] public string? InternalNotes { get; init; }
+> }
+> ```
+> *Design Note: This provides belt-and-braces security. If a future controller forgets to trigger `ShapeData` and serializes the DTO directly, `[JsonIgnore]` acts as a final firewall to hide sensitive values.*
+
+> [!NOTE]
+> **Step 4: Add HATEOAS Link Generation (Honest Scope)**
+> 
+> Create `TmsApi.Application/DTOs/LinkDto.cs`:
+> ```csharp
+> namespace Tms.Api.Dtos; // Aligned with the solution domain contract
+> 
+> public record LinkDto(string Href, string Rel, string Method);
+> ```
+> *Design Note: Real REST APIs that adopt HATEOAS keep the link set small: `self`, `next`, and `prev` for collections, plus exactly one transition action link per resource. Decoupling the client from URL structure is the objective; replacing internal routing with hypermedia is not.*
+
+> [!NOTE]
+> **Step 5: Update the V2 Courses Controller**
+> 
+> Integrate the data shaping utilities and hyperlinks directly into your `Controllers/V2/CoursesController.cs`:
+> ```csharp
+> [HttpGet]
+> public async Task<IActionResult> GetCourses(
+>    [FromQuery] string? fields,
+>    [FromQuery] PagedRequest paging,
+>    CancellationToken ct)
+> {
+>    var courses = await mediator.Send(new GetCoursesQuery(paging), ct);
+> 
+>    var shaped = courses.Items.ShapeData(fields, CourseDtoFields.Allowed);
+> 
+>    var links = new List<LinkDto>
+>    {
+>        new(Url.Action(nameof(GetCourses), new { page = courses.Page, fields })!, "self", "GET")
+>    };
+>    if (courses.HasNext)
+>        links.Add(new(Url.Action(nameof(GetCourses), new { page = courses.Page + 1, fields })!, "next", "GET"));
+>    if (courses.HasPrevious)
+>        links.Add(new(Url.Action(nameof(GetCourses), new { page = courses.Page - 1, fields })!, "prev", "GET"));
+> 
+>    return Ok(new
+>    {
+>        Data = shaped,
+>        Meta = new
 >        {
->            await Groups.AddToGroupAsync(Context.ConnectionId, GroupNames.Student(studentId));
->        }
->        await base.OnConnectedAsync();
->    }
-> 
->    public async Task JoinCourseGroup(string courseCode)
->    {
->        await Groups.AddToGroupAsync(Context.ConnectionId, GroupNames.Course(courseCode));
->    }
-> 
->    public async Task LeaveCourseGroup(string courseCode)
->    {
->        await Groups.RemoveFromGroupAsync(Context.ConnectionId, GroupNames.Course(courseCode));
->    }
-> 
->    public override async Task OnDisconnectedAsync(Exception? exception)
->    {
->        // SignalR removes the connection from all groups automatically.
->        await base.OnDisconnectedAsync(exception);
->    }
+>            courses.TotalCount, courses.Page, courses.TotalPages,
+>            courses.HasNext, courses.HasPrevious
+>        },
+>        Links = links
+>    });
 > }
 > 
-> public static class GroupNames
+> [HttpGet("{code}")]
+> public async Task<IActionResult> GetCourse(string code, CancellationToken ct)
 > {
->    public static string Student(string studentId) => \$"student-{studentId}";
->    public static string Course(string courseCode) => \$"course-{courseCode}";
-> }
-> ```
-> *Design Note: Centralising group names in a static class (`GroupNames`) enforces production discipline. Typos like `studnet-` are caught at code review instead of failing silently at runtime.*
-
-> [!NOTE]
-> **Step 3: Register SignalR Services**
+>    var course = await mediator.Send(new GetCourseQuery(code), ct);
+>    if (course is null) return NotFound();
 > 
-> Open `Program.cs`. Register the SignalR engine and map the hub connection route:
-> ```csharp
-> builder.Services.AddSignalR();
-> 
-> // After app.Build()
-> app.MapHub<TmsHub>("/hubs/tms");
-> ```
-
-> [!NOTE]
-> **Step 4: Notify from the Background Worker via the Student Group**
-> 
-> Update `TranscriptWorker` so it pushes a notification to the student’s targeted group when the transcript flips to `Ready`. Replace your worker class signature and `MarkReadyAsync` block from Exercise 5:
-> 
-> ```csharp
-> using Microsoft.AspNetCore.SignalR;
-> using TmsApi.Api.Hubs;
-> using TmsApi.Application.Hubs;
-> 
-> public class TranscriptWorker(
->    Channel<TranscriptRequest> channel,
->    IServiceScopeFactory scopeFactory,
->    ITranscriptStatusStore statusStore,
->    IHubContext<TmsHub, ITmsHubClient> hubContext,
->    ILogger<TranscriptWorker> logger)
->    : BackgroundService
-> {
->    protected override async Task ExecuteAsync(CancellationToken ct)
+>    return Ok(new
 >    {
->        logger.LogInformation("Transcript worker started.");
-> 
->        await foreach (var request in channel.Reader.ReadAllAsync(ct))
+>        Data = course,
+>        Links = new[]
 >        {
->            var reportId = request.ReportId!;
->            try
->            {
->                await statusStore.MarkProcessingAsync(reportId, ct);
->                await Task.Delay(TimeSpan.FromSeconds(5), ct);
-> 
->                var downloadUrl = \$"/api/v2/transcripts/{reportId}/download";
->                await statusStore.MarkReadyAsync(reportId, downloadUrl, ct);
-> 
->                await hubContext.Clients
->                    .Group(GroupNames.Student(request.StudentId.ToString()))
->                    .ReceiveTranscriptReady(reportId, downloadUrl);
-> 
->                logger.LogInformation(
->                    "Transcript ready, notification sent: {ReportId} to {Group}",
->                    reportId, GroupNames.Student(request.StudentId.ToString()));
->            }
->            catch (Exception ex)
->            {
->                logger.LogError(ex, "Transcript generation failed: {ReportId}", reportId);
->                await statusStore.MarkFailedAsync(reportId, ex.Message, CancellationToken.None);
->            }
+>            new LinkDto(Url.Action(nameof(GetCourse), new { code })!, "self", "GET"),
+>            new LinkDto(Url.Action("Enroll", "Enrollments", new { courseCode = code })!, "enroll", "POST")
 >        }
->    }
+>    });
 > }
 > ```
 
-> [!NOTE]
-> **Step 5: Test with Browser DevTools (With Auto-Reconnect)**
-> 
-> Open the API in your browser (the Scalar documentation page is fine). Open DevTools (`F12`) $\rightarrow$ Console, and execute this testing block:
-> 
-> ```javascript
-> const signalR = await import("https://cdn.jsdelivr.net/npm/@microsoft/signalr@8.0.0/dist/browser/signalr.min.js");
-> 
-> const connection = new signalR.HubConnectionBuilder()
->  .withUrl("/hubs/tms?studentId=1")
->  .withAutomaticReconnect([0, 2000, 10000, 30000])
->  .configureLogging(signalR.LogLevel.Information)
->  .build();
-> 
-> connection.onreconnecting((err) => console.warn("Reconnecting…", err?.message ?? ""));
-> connection.onreconnected((id) => console.info("Reconnected with connection id", id));
-> connection.on("ReceiveTranscriptReady", (reportId, url) => console.log(`Transcript ready: \${reportId} at \${url}`));
-> 
-> await connection.start();
-> console.log("Connected to TmsHub for student 1");
-> ```
-> *Design Note: `.withAutomaticReconnect([0, 2000, 10000, 30000])` forces the client to re-establish connection drops immediately, or after 2s, 10s, and 30s intervals. This keeps frontends from silently breaking when the backend restarts.*
+#### Step 6: Test and Verify Security Constraints
+Launch your environment and verify input parsing constraints across your shell console layouts:
 
-**Execution Test Trigger:**
-Open a separate terminal window and dispatch a transcript payload for student 1:
+**1. Full Query Response Verification (Default Whitelist):**
 ```bash
-curl -X POST https://localhost:5001/api/v2/transcripts \
-  -H "Content-Type: application/json" \
-  -d '{"studentId": 1}'
+curl https://localhost:5001/api/v2/courses
 ```
-* **Expected Verification State:** 
-  * Within ~5 seconds, the browser console logs: `Transcript ready: <reportId> at /api/v2/transcripts/<reportId>/download`.
-  * Open a second browser tab connected with `?studentId=2`. Trigger the transcript for student 1 again. Tab 2 must receive nothing, proving the message isolation layer is routing exclusively to the student-1 group.
-  * Restarting the API will briefly cause the client to log `Reconnecting...` then `Reconnected`, picking up notifications automatically without refreshing.
 
-> [!NOTE]
-> **Step 6: Production Scaling and Backplane Strategies**
-> 
-> When you scale out to two API pods behind a network load balancer, an architectural split happens: if a student connects to pod A but the worker on pod B compiles their transcript, the event vanishes because pod B cannot see pod A's localized group registry. To resolve this cluster boundary, implement a backplane message transport so every pod publishes and subscribes to events across instances.
-> 
-> **Option A: Redis Backplane (Self-Hosted Model)**
-> ```csharp
-> builder.Services.AddSignalR().AddStackExchangeRedis(
->    builder.Configuration.GetConnectionString("Redis")!,
->    options => options.Configuration.ChannelPrefix = "tms-signalr");
-> ```
-> 
-> **Option B: Azure SignalR Service (Managed Platform Model)**
-> ```csharp
-> builder.Services.AddSignalR().AddAzureSignalR(
->    builder.Configuration.GetConnectionString("AzureSignalR"));
-> ```
-> *Note: For learning purposes, a single-pod topology is sufficient. You do not need to activate a backplane until your cloud topology shifts from one replica to multiple concurrent pods.*
+**2. Shaped Query Response Verification (Requesting `id` and `title` Only):**
+```bash
+curl "https://localhost:5001/api/v2/courses?fields=id,title"
+```
+
+**3. Malicious / Invalid Field Manipulation Probing:**
+```bash
+curl -i "https://localhost:5001/api/v2/courses?fields=id,passwordHash"
+curl -i "https://localhost:5001/api/v2/courses?fields=id,internalNotes"
+```
+*Expected Verification State:* Queries 1 and 2 return clean JSON properties mapped precisely to your inputs. Query 3 must be blocked immediately, returning an HTTP `400 Bad Request` holding your custom `BadRequestException` validation detail payload instead of passing arbitrary property parameters to the compiler.
