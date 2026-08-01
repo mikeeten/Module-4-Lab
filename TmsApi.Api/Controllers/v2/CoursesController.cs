@@ -1,56 +1,61 @@
 using Microsoft.AspNetCore.Mvc;
 using TmsApi.Application.DTOs;
-using TmsApi.Application.Interfaces;
+using TmsApi.Application.Utilities;
+using MediatR;
+using TmsApi.Application.Queries.Courses;
 
 namespace TmsApi.Api.Controllers.V2;
-
 [ApiController]
 [Route("api/v{version:apiVersion}/courses")]
 [ApiVersion("2.0")]
-public class CoursesController(ICachedCourseService cachedService) : ControllerBase
+public class CoursesController(IMediator mediator) : ControllerBase
 {
     [HttpGet]
     public async Task<IActionResult> GetCourses(
-        [FromQuery] int page = 1,
-        [FromQuery] int pageSize = 20,
-        CancellationToken ct = default)
+        [FromQuery] string? fields,
+        [FromQuery] PagedRequest paging,
+        CancellationToken ct)
     {
-        page = Math.Max(1, page);
-        pageSize = Math.Clamp(pageSize, 1, 50);
+     var courses = await mediator.Send(new GetCoursesQuery(paging), ct);
+// courses is a PagedResponse<CourseDto>
+        var shaped = courses.Items.ShapeData(fields, CourseDtoFields.Allowed);
 
-        // Fetch all courses through the cache
-        var allCourses = await cachedService.GetAllCoursesAsync(ct);
+        var links = new List<LinkDto>
+        {
+            new(Url.Action(nameof(GetCourses), new { page = courses.Page, fields })!, "self", "GET")
+        };
 
-        var totalCount = allCourses.Count;
-        var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
-        var hasNext = page < totalPages;
-        var hasPrevious = page > 1;
+        if (courses.HasNext)
+            links.Add(new(Url.Action(nameof(GetCourses), new { page = courses.Page + 1, fields })!, "next", "GET"));
 
-        // Apply paging in-memory
-        var rows = allCourses
-            .OrderBy(c => c.Title)
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
-            .ToList();
+        if (courses.HasPrevious)
+            links.Add(new(Url.Action(nameof(GetCourses), new { page = courses.Page - 1, fields })!, "prev", "GET"));
 
         return Ok(new
         {
-            data = rows,
-            meta = new
+            Data = shaped,
+            Meta = new
             {
-                totalCount,
-                page,
-                pageSize,
-                totalPages,
-                hasNext,
-                hasPrevious
+                courses.TotalCount, courses.Page, courses.TotalPages,
+                courses.HasNext, courses.HasPrevious
             },
-            links = new
+            Links = links
+        });
+    }
+
+    [HttpGet("{code}")]
+    public async Task<IActionResult> GetCourse(string code, CancellationToken ct)
+    {
+        var course = await mediator.Send(new GetCourseQuery(code), ct);
+        if (course is null) return NotFound();
+
+        return Ok(new
+        {
+            Data = course,
+            Links = new[]
             {
-                self = $"/api/v2/courses?page={page}&pageSize={pageSize}",
-                next = hasNext ? $"/api/v2/courses?page={page + 1}&pageSize={pageSize}" : null,
-                prev = hasPrevious ? $"/api/v2/courses?page={page - 1}&pageSize={pageSize}" : null,
-                enroll = "/api/v2/enrollments"
+                new LinkDto(Url.Action(nameof(GetCourse), new { code })!, "self", "GET"),
+                new LinkDto(Url.Action("Enroll", "Enrollments", new { courseCode = code })!, "enroll", "POST")
             }
         });
     }
