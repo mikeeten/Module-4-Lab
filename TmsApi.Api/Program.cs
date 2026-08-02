@@ -1,3 +1,5 @@
+using HealthChecks.UI.Client;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using TmsApi;
 using TmsApi.Infrastructure.Persistence;
 using TmsApi.Domain.Entities;
@@ -30,7 +32,13 @@ using Polly;
 using Polly.CircuitBreaker;
 using Polly.Retry;
 using Polly.Timeout;
+using OpenTelemetry.Trace;
+using OpenTelemetry.Metrics;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using TmsApi.Infrastructure.ExternalServices;
+
+
+
 
 
 
@@ -99,7 +107,37 @@ builder.Services.AddVersionedApiExplorer(options =>
     options.GroupNameFormat = "'v'VVV"; // e.g. v1, v2
     options.SubstituteApiVersionInUrl = true;
 });
-builder.Services.AddHealthChecks();
+
+builder.Services.AddHealthChecks()
+    .AddCheck("self", () => HealthCheckResult.Healthy())
+    .AddDbContextCheck<TmsDbContext>("database");
+
+builder.Services.AddOpenTelemetry()
+    .WithTracing(tracer =>
+    {
+        tracer
+            .AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation()
+            .AddEntityFrameworkCoreInstrumentation() // now available
+            .AddConsoleExporter()
+            .AddOtlpExporter(options =>
+            {
+                options.Endpoint = new Uri("http://localhost:4317");
+            });
+    })
+    .WithMetrics(metrics =>
+    {
+        metrics
+            .AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation()
+            .AddRuntimeInstrumentation()
+            .AddProcessInstrumentation() // now available
+            .AddConsoleExporter()
+            .AddOtlpExporter(options =>
+            {
+                options.Endpoint = new Uri("http://localhost:4317");
+            });
+    });
 
 builder.Services.AddResiliencePipeline("certificate-api", pipeline =>
 {
@@ -315,10 +353,10 @@ app.MapHub<TmsHub>("/hubs/tms")
    .AllowAnonymous()
    .DisableRateLimiting();
 app.UseStaticFiles();
-
-// Exempt health checks
-app.MapHealthChecks("/health/live").DisableRateLimiting();
-app.MapHealthChecks("/health/ready").DisableRateLimiting();
+app.MapHealthChecks("/health", new HealthCheckOptions
+{
+    ResponseWriter = UIResponseWriter.WriteHealthCheckUIResponse
+});
 
 // --- Lab-only fake certificate service ---
 var attempts = 0;
