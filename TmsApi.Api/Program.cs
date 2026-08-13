@@ -257,12 +257,10 @@ builder.Services.AddHttpClient<ICertificateService, CertificateService>((sp, cli
 
 builder.Services.AddCors(options =>
 {
-    options.AddPolicy("AllowAll", policy =>
-    {
-        policy.AllowAnyOrigin()
+    options.AddPolicy("AllowAngular", policy =>
+        policy.WithOrigins("http://localhost:4200")
               .AllowAnyHeader()
-              .AllowAnyMethod();
-    });
+              .AllowAnyMethod());
 });
 
 builder.Services.AddControllers();
@@ -340,7 +338,7 @@ else
 app.UseExceptionHandler("/api/error");
 app.UseStatusCodePages();
 app.UseRouting();
-app.UseCors("AllowAll");   // must be before MapHub
+app.UseCors("AllowAngular");   // must be before MapHub
 app.UseAuthentication(); // establish identity
 
 // Enable rate limiting middleware
