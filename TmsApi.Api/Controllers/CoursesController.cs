@@ -13,8 +13,7 @@ namespace TmsApi.Api.Controllers;
 [Produces("application/json")] // ✅ Declares response content type
 [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status500InternalServerError)] // ✅ Catch-all for unhandled exceptions
 public class CoursesController(
-    ICourseService courseService,
-    LinkGenerator linkGenerator) : ControllerBase
+    ICourseService courseService) : ControllerBase
 {
     [HttpGet]
     [ProducesResponseType(typeof(PagedResponse<CourseResponseDto>), StatusCodes.Status200OK)]
