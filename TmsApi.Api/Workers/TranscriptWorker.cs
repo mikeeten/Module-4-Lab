@@ -1,13 +1,12 @@
 using System.Threading.Channels;
 using TmsApi.Application.Transcripts;
-using TmsApi.Infrastructure.Transcripts;
+using TmsApi.Infrastructure.Transcripts;         // TmsHub lives here
+using TmsApi.Application.Hubs;
 namespace TmsApi.Api.Workers;
 using Microsoft.AspNetCore.SignalR;
 using TmsApi.Api.Hubs;
-using TmsApi.Application.Hubs;
 public class TranscriptWorker(
     Channel<TranscriptRequest> channel,
-    IServiceScopeFactory scopeFactory,
     ITranscriptStatusStore statusStore,
     IHubContext<TmsHub, ITmsHubClient> hubContext,
     ILogger<TranscriptWorker> logger) : BackgroundService
@@ -28,8 +27,8 @@ public class TranscriptWorker(
                 await statusStore.MarkReadyAsync(reportId, downloadUrl, ct);
 
                 await hubContext.Clients
-                    .Group(GroupNames.Student(request.StudentId.ToString()))
-                    .ReceiveTranscriptReady(reportId, downloadUrl);
+                .Group($"student-{request.StudentId}")
+                .ReceiveTranscriptReady(reportId, downloadUrl);
 
                 logger.LogInformation("Transcript ready, notification sent: {ReportId}", reportId);
             }
