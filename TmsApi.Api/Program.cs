@@ -255,12 +255,20 @@ builder.Services.AddHttpClient<ICertificateService, CertificateService>((sp, cli
     client.BaseAddress = new Uri(baseUrl);
 });
 
+var allowedOrigins = builder.Configuration
+    .GetSection("AllowedOrigins")
+    .Get<string[]>() ?? ["http://localhost:4200"];
+
 builder.Services.AddCors(options =>
 {
-    options.AddPolicy("AllowAngular", policy =>
-        policy.WithOrigins("http://localhost:4200")
-              .AllowAnyHeader()
-              .AllowAnyMethod());
+    options.AddPolicy("TmsClient", policy =>
+    {
+        policy.WithOrigins(allowedOrigins)
+            .AllowAnyHeader()
+            .AllowAnyMethod()
+            .AllowCredentials()
+            .SetPreflightMaxAge(TimeSpan.FromMinutes(10));
+    });
 });
 
 builder.Services.AddControllers();
@@ -338,7 +346,7 @@ else
 app.UseExceptionHandler("/api/error");
 app.UseStatusCodePages();
 app.UseRouting();
-app.UseCors("AllowAngular");   // must be before MapHub
+app.UseCors("TmsClient");   // must be before MapHub
 app.UseAuthentication(); // establish identity
 
 // Enable rate limiting middleware
