@@ -1,5 +1,6 @@
 using HealthChecks.UI.Client;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.AspNetCore.Antiforgery;
 using TmsApi;
 using TmsApi.Infrastructure.Persistence;
 using TmsApi.Domain.Entities;
@@ -36,6 +37,7 @@ using OpenTelemetry.Trace;
 using OpenTelemetry.Metrics;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using TmsApi.Infrastructure.ExternalServices;
+using TmsApi.Application.DTOs;
 
 
 
@@ -271,6 +273,12 @@ builder.Services.AddCors(options =>
     });
 });
 
+builder.Services.AddAntiforgery(options =>
+{
+    options.HeaderName = "X-XSRF-TOKEN";
+});
+
+
 builder.Services.AddControllers();
 
 builder.Services.AddSignalR();
@@ -351,6 +359,27 @@ app.UseAuthentication(); // establish identity
 
 // Enable rate limiting middleware
 app.UseRateLimiter();
+
+app.Use(async (context, next) =>
+{
+    if (context.User.Identity?.IsAuthenticated == true ||
+        context.Request.Cookies.ContainsKey("tms_auth"))
+    {
+        var antiforgery = context.RequestServices.GetRequiredService<IAntiforgery>();
+        var tokens = antiforgery.GetAndStoreTokens(context);
+
+        context.Response.Cookies.Append("XSRF-TOKEN", tokens.RequestToken!,
+            new CookieOptions
+            {
+                HttpOnly = false, // must be readable by Angular
+                Secure = !builder.Environment.IsDevelopment(),
+                SameSite = SameSiteMode.Strict
+            });
+    }
+
+    await next(context);
+});
+
 
 app.UseAuthorization(); // enforce policies
 
