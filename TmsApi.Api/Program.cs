@@ -43,8 +43,10 @@ using TmsApi.Application.DTOs;
 
 
 
-
 var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddProblemDetails();
+
 
 builder.Services.AddMediatR(cfg =>
     cfg.RegisterServicesFromAssembly(typeof(EnrollStudentHandler).Assembly));
@@ -392,6 +394,7 @@ app.MapHealthChecks("/health", new HealthCheckOptions
 {
     ResponseWriter = UIResponseWriter.WriteHealthCheckUIResponse
 });
+app.MapHub<TmsHub>("/hubs/tms").RequireCors("TmsClient");
 
 // --- Lab-only fake certificate service ---
 var attempts = 0;
