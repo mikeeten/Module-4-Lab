@@ -38,6 +38,8 @@ using OpenTelemetry.Metrics;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using TmsApi.Infrastructure.ExternalServices;
 using TmsApi.Application.DTOs;
+using TmsApi.Infrastructure.Tests;
+using Microsoft.AspNetCore.Identity;
 
 
 
@@ -283,6 +285,22 @@ builder.Services.AddAntiforgery(options =>
 
 builder.Services.AddControllers();
 
+builder.Services.AddIdentityCore<TmsUser>(options =>
+{
+    // Enterprise Password Policy
+    options.Password.RequiredLength = 12;
+    options.Password.RequireUppercase = true;
+    options.Password.RequireDigit = true;
+    options.Password.RequireNonAlphanumeric = true;
+
+    // Brute-Force Lockout Protection
+    options.Lockout.MaxFailedAccessAttempts = 5;
+    options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15);
+    options.Lockout.AllowedForNewUsers = true;
+})
+.AddRoles<IdentityRole>()
+.AddEntityFrameworkStores<TmsDbContext>();
+
 builder.Services.AddSignalR();
 
 builder.Services.AddProblemDetails();
@@ -443,4 +461,6 @@ if (app.Environment.IsDevelopment())
     var context = scope.ServiceProvider.GetRequiredService<TmsDbContext>();
     await DataSeeder.SeedAsync(context);
 }
+
+CryptoDemoTest.Run();
 app.Run();
