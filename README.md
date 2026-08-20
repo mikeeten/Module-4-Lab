@@ -1,147 +1,220 @@
-### Exercise 9: Production Polish Health Checks and Observability (LO 7.9)
+### Exercise 1: The Mechanics of Password Hashing
 
-**Context:** Everything you have built—versioning, CQRS, caching, rate limiting, async workers, SignalR, shaping, and Polly resilience—remains invisible to the operations team tasked with keeping it running during a 3 a.m. incident. Without health checks, the load balancer cannot distinguish a healthy pod from a hung one. Without telemetry metrics, general complaints like “the API feels slow” cannot be translated into clear data analysis, such as “p95 latency on `/api/v2/courses` jumped from 80 ms to 3 s at 09:14.” This exercise wires the core instrumentation baseline a senior reviewer expects on a production-bound API: liveness/readiness probes, structured logs with correlation IDs, and OpenTelemetry traces and metrics.
-
-#### Step 1 Health checks: liveness vs readiness (they are not the same)
-The most common production mistake is one `/health` endpoint that does both jobs. Liveness answers “is the process running?” used by the orchestrator to decide whether to restart the pod. It must be cheap and never depend on external services. Readiness answers “is this pod ready to receive traffic?” used by the load balancer to take pods in and out of rotation. It should depend on external services (database, Redis) because a pod that cannot reach its database should be removed from the pool, not restarted.
-
-Configure both. In Program.cs:
-
-```csharp
-using Microsoft.Extensions.Diagnostics.HealthChecks;
-using HealthChecks.NpgSql;
-
-builder.Services.AddHealthChecks()
-   .AddCheck("self", () => HealthCheckResult.Healthy("alive"),
-       tags: ["live"])
-   .AddNpgSql(
-       connectionString: builder.Configuration.GetConnectionString("Tms")!,
-       name: "postgres",
-       tags: ["ready"])
-   // Optional: a Redis check, only if you wired Redis in Ex 3 or Ex 6.
-   // .AddRedis(builder.Configuration.GetConnectionString("Redis")!, tags: ["ready"])
-   ;
-```
-
-After `var app = builder.Build();`, expose the two probes (and exempt them from rate limiting you set this up in Ex 4):
-
-```csharp
-app.MapHealthChecks("/health/live", new HealthCheckOptions
-{
-   Predicate = check => check.Tags.Contains("live")
-}).DisableRateLimiting();
-
-app.MapHealthChecks("/health/ready", new HealthCheckOptions
-{
-   Predicate = check => check.Tags.Contains("ready")
-}).DisableRateLimiting();
-```
-
-**Testing Probes:**
-```bash
-curl -i https://localhost:5001/health/live
-curl -i https://localhost:5001/health/ready
-```
-*Expected Verification State:* Both should return `200 OK` with body `Healthy`. Stop your PostgreSQL service and re-curl `/health/ready`—it should switch to `503 Service Unavailable` with body `Unhealthy` while `/health/live` keeps returning `200 OK`. That difference is the entire point of separating the two probes.
+**Context:** Storing plain-text passwords or unsalted cryptographic hashes (such as raw MD5 or SHA256) inside storage tables presents severe systemic security vulnerabilities. Modern secure architectures utilize algorithms like BCrypt, which automatically apply a unique random salt and an adjustable cost work factor to slow down brute-force and rainbow-table dictionary compilation attacks.
 
 > [!NOTE]
-> **Step 2 Structured logs with the request trace id**
+> **Step 1: Install BCrypt Package**
 > 
-> `IExceptionHandler` (Exercise 2) already uses `httpContext.TraceIdentifier` in error responses. To make the same id appear in every log line, register the trace identifier as a log scope. ASP.NET does this automatically when you enable W3C TraceContext (the default in .NET 10), but you must use a structured log formatter so the trace id is queryable. Configure JSON console output in `Program.cs`:
-> 
-> ```csharp
-> builder.Logging.AddJsonConsole(options =>
-> {
->    options.IncludeScopes = true;
->    options.JsonWriterOptions = new() { Indented = false };
-> });
-> ```
-> *Observation Loop:* Now every log line is JSON with `TraceId`, `SpanId`, `RequestId`, and any `BeginScope` properties. The `LoggingBehavior` from Ex 2 already adds `RequestName` and `CorrelationId` to scope those flow through automatically. You can grep one trace through the entire stack:
+> Open a terminal inside your root project directory and install the optimized BCrypt package dependency to your infrastructure module layer:
 > ```bash
-> dotnet run --project TmsApi.Api 2>&1 | jq 'select(.TraceId == "abc123…")'
+> dotnet add TmsApi.Infrastructure/TmsApi.Infrastructure.csproj package BCrypt.Net-Next
 > ```
 
 > [!NOTE]
-> **Step 3 OpenTelemetry traces, metrics, and logs (one configuration block)**
+> **Step 2: Create Cryptography Service**
 > 
-> Add the OpenTelemetry registration in `Program.cs`:
-> 
+> Create a verification utility file at `TmsApi.Infrastructure/Services/CryptoDemoService.cs`:
 > ```csharp
-> using OpenTelemetry.Metrics;
-> using OpenTelemetry.Resources;
-> using OpenTelemetry.Trace;
+> namespace TmsApi.Infrastructure.Services;
 > 
-> const string ServiceName = "tms-api";
-> 
-> builder.Services.AddOpenTelemetry()
->    .ConfigureResource(r => r.AddService(serviceName: ServiceName, serviceVersion: "1.0.0"))
->    .WithTracing(t => t
->        .AddSource(ServiceName)
->        .AddAspNetCoreInstrumentation()
->        .AddHttpClientInstrumentation()
->        .AddOtlpExporter())
->    .WithMetrics(m => m
->        .AddMeter(ServiceName)
->        .AddAspNetCoreInstrumentation()
->        .AddHttpClientInstrumentation()
->        .AddRuntimeInstrumentation()
->        .AddOtlpExporter());
-> ```
-> *Collector Deployment Pattern:* The OTLP exporter sends to `http://localhost:4317` by default. For the lab, that means: install Aspire Dashboard (`dotnet tool install -g Aspire.Dashboard`) or run a local Jaeger container (`docker run --rm -p 16686:16686 -p 4317:4317 jaegertracing/all-in-one`). Hit any TMS endpoint a few times and you should see a service named `tms-api` with traces in the dashboard within seconds.
-> 
-> If your environment cannot run a collector, the OTLP exporter silently drops spans rather than crashing the API. The instrumentation still records—the day someone wires up a collector, traces appear without a single code change. That is the point of OpenTelemetry as a standard.
-
-> [!NOTE]
-> **Step 4 One custom meter that proves your value**
-> 
-> The standard ASP.NET instrumentation gives you request counts, latency histograms, and exception counts for free. The signal that says “your code is running” is a custom meter tied to a thing only you know about. Add one for cache hit ratio:
-> 
-> Create `TmsApi.Infrastructure/Caching/TmsMeters.cs`:
-> ```csharp
-> using System.Diagnostics.Metrics;
-> 
-> namespace TmsApi.Infrastructure.Caching;
-> 
-> public static class TmsMeters
+> public class CryptoDemoService
 > {
->    public static readonly Meter Meter = new("tms-api");
+>     public string HashUserPassword(string plainText)
+>     {
+>         // BCrypt automatically generates a unique random salt and prepends it straight into the output string.
+>         // workFactor: 12 triggers 2^12 key expansion hashing iterations to restrict dictionary attacks.
+>         return BCrypt.Net.BCrypt.HashPassword(plainText, workFactor: 12);
+>     }
 > 
->    public static readonly Counter<long> CacheHits =
->        Meter.CreateCounter<long>("tms.cache.hits", description: "Course cache hits");
-> 
->    public static readonly Counter<long> CacheMisses =
->        Meter.CreateCounter<long>("tms.cache.misses", description: "Course cache misses");
+>     public bool VerifyUserPassword(string plainText, string hashedDbPassword)
+>     {
+>         return BCrypt.Net.BCrypt.Verify(plainText, hashedDbPassword);
+>     }
 > }
 > ```
+
+> [!NOTE]
+> **Step 3: Test and Observe Salt Uniqueness**
 > 
-> Update the `CachedCourseService` from Ex 3 to record:
+> Inspect the core mechanism via an endpoint or a temporary unit test script method to observe why unique random hashes matter:
 > ```csharp
-> if (dbHit)
->    TmsMeters.CacheMisses.Add(1, new KeyValuePair<string, object?>("key.kind", "course"));
-> else
->    TmsMeters.CacheHits.Add(1, new KeyValuePair<string, object?>("key.kind", "course"));
-> ```
-> *Observation Loop:* Run the load test from Ex 3 again. The Aspire/Jaeger dashboard now shows a metric `tms.cache.hits{key.kind="course"}` jumping while `tms.cache.misses{key.kind="course"}` stays near zero—the signal that the cache is doing its job, in production, in real time.
+> var service = new CryptoDemoService();
+> string hash1 = service.HashUserPassword("Password123!");
+> string hash2 = service.HashUserPassword("Password123!");
 > 
-> *The interview-correct mental model:* Instrument your business decisions (cache hit/miss, breaker open/close, transcript queue depth, enrollment failure reasons), not just your HTTP traffic. Anyone can read p95 latency. Only your team can read “courses cache hit ratio dropped to 60 % in the last 10 minutes” and instantly know which deploy broke the invalidation logic.
+> // hash1 and hash2 evaluate as completely different text strings because of unique random salts!
+> Console.WriteLine(\$"Hash 1: {hash1}");
+> Console.WriteLine(\$"Hash 2: {hash2}");
+> 
+> // Both verify successfully to true against the exact same plain text payload:
+> bool match1 = service.VerifyUserPassword("Password123!", hash1); // returns true
+> bool match2 = service.VerifyUserPassword("Password123!", hash2); // returns true
+> ```
+> 
+> > [!CAUTION]
+> > **Production Cryptography Decision Rule:** Never design or implement custom password hashing algorithms inside production codebases. From Exercise 2 onward, you will delegate security state management entirely to the native `UserManager` and security providers mapped inside the ASP.NET Core Identity engine.
 
-#### Step 5 Verify
-Run a small end-to-end script:
+---
 
-```bash
-# Liveness and readiness
-curl -s -o /dev/null -w "%{http_code}\n" https://localhost:5001/health/live
-curl -s -o /dev/null -w "%{http_code}\n" https://localhost:5001/health/ready
+### Exercise 2: ASP.NET Core Identity Setup & AuthController
 
-# Drive some traffic so traces and metrics flow
-for i in \$(seq 1 20); do
- curl -s https://localhost:5001/api/v2/courses > /dev/null
-done
-```
-*(Look in your `dotnet run` console; you should see JSON with `"TraceId"` populated).*
+**Context:** Enterprise identity tracking requires extensible database schemas capable of handling normalized authentication profiles, locked states, multi-factor tokens, and descriptive identity properties under a unified tracking pipeline.
 
-Open your local OTel collector (Aspire Dashboard, Jaeger, or whatever you ran in Step 3) and confirm:
-* A service `tms-api` is visible.
-* Traces show spans for `GET /api/v2/courses` with HTTP attributes, plus a child span for the EF Core query.
-* Metrics include `tms.cache.hits` and `tms.cache.misses` with rising counters.
+> [!NOTE]
+> **Step 1: Extend IdentityUser Entities**
+> 
+> Create your custom user entity schema extending the native base class at `TmsApi.Domain/Entities/TmsUser.cs`:
+> ```csharp
+> using Microsoft.AspNetCore.Identity;
+> 
+> namespace TmsApi.Domain.Entities;
+> 
+> public class TmsUser : IdentityUser
+> {
+>     public string FirstName { get; set; } = string.Empty;
+>     public string LastName { get; set; } = string.Empty;
+>     public string? Department { get; set; }
+> }
+> ```
+> [!NOTE]
+> **Step 2: Update DbContext Representation**
+> 
+> Open `TmsApi.Infrastructure/Persistence/TmsDbContext.cs`. Alter your application context definition to inherit from `IdentityDbContext<TmsUser>` to hook in the default authentication tables:
+> ```csharp
+> using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
+> using Microsoft.EntityFrameworkCore;
+> using TmsApi.Domain.Entities;
+> 
+> namespace TmsApi.Infrastructure.Persistence;
+> 
+> public class TmsDbContext : IdentityDbContext<TmsUser>
+> {
+>     public TmsDbContext(DbContextOptions<TmsDbContext> options) : base(options) { }
+> }
+> ```
 
+> [!NOTE]
+> **Step 3: Configure Identity Services in Program.cs**
+> 
+> Open `Program.cs` and replace your raw security configurations with hardier enterprise-grade password and lockout lifecycle guidelines:
+> ```csharp
+> builder.Services.AddIdentityCore<TmsUser>(options =>
+> {
+>     // Enterprise Password Policy
+>     options.Password.RequiredLength = 12;
+>     options.Password.RequireUppercase = true;
+>     options.Password.RequireDigit = true;
+>     options.Password.RequireNonAlphanumeric = true;
+> 
+>     // Brute-Force Lockout Protection
+>     options.Lockout.MaxFailedAccessAttempts = 5;
+>     options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15);
+>     options.Lockout.AllowedForNewUsers = true;
+> })
+> .AddRoles()
+> .AddEntityFrameworkStores<TmsDbContext>();
+> ```
+
+> [!NOTE]
+> **Step 4: Replace the Demo AuthController with Identity Infrastructure**
+> 
+> Swap out the temporary mock data endpoints with a robust implementation driven by the native `UserManager` and `RoleManager` workflow engines. 
+> 
+> Update `TmsApi.Api/Controllers/AuthController.cs`:
+> ```csharp
+> using Microsoft.AspNetCore.Identity;
+> using Microsoft.AspNetCore.Mvc;
+> using TmsApi.Domain.Entities;
+> 
+> namespace TmsApi.Api.Controllers;
+> 
+> [ApiController]
+> [Route("api/[controller]")]
+> public class AuthController(
+>     UserManager<TmsUser> userManager,
+>     RoleManager roleManager) : ControllerBase
+> {
+>     public record RegisterRequest(string Email, string Password, string FirstName, string LastName, string Role);
+>     public record LoginRequest(string Email, string Password);
+> 
+>     [HttpPost("register")]
+>     public async Task<IActionResult> Register([FromBody] RegisterRequest request)
+>     {
+>         var existingUser = await userManager.FindByEmailAsync(request.Email);
+>         if (existingUser != null)
+>         {
+>             // Prevent account enumeration by returning a generic success signal response
+>             return Ok(new { message = "Registration request received." });
+>         }
+> 
+>         var user = new TmsUser
+>         {
+>             UserName = request.Email,
+>             Email = request.Email,
+>             FirstName = request.FirstName,
+>             LastName = request.LastName
+>         };
+> 
+>         var result = await userManager.CreateAsync(user, request.Password);
+>         if (!result.Succeeded)
+>         {
+>             var errors = result.Errors.Select(e => e.Description);
+>             return BadRequest(new { errors });
+>         }
+> 
+>         // Ensure requested security role exists
+>         if (!await roleManager.RoleExistsAsync(request.Role))
+>         {
+>             await roleManager.CreateAsync(new IdentityRole(request.Role));
+>         }
+> 
+>         await userManager.AddToRoleAsync(user, request.Role);
+>         return Ok(new { message = "Registration successful." });
+>     }
+> 
+>     [HttpPost("login")]
+>     public async Task<IActionResult> Login([FromBody] LoginRequest request)
+>     {
+>         var user = await userManager.FindByEmailAsync(request.Email);
+>         if (user == null)
+>         {
+>             return Unauthorized(new { detail = "Invalid credentials." });
+>         }
+> 
+>         if (await userManager.IsLockedOutAsync(user))
+>         {
+>             return StatusCode(423, new { detail = "Account locked due to multiple failed login attempts. Try again in 15 minutes." });
+>         }
+> 
+>         var validPassword = await userManager.CheckPasswordAsync(user, request.Password);
+>         if (!validPassword)
+>         {
+>             await userManager.AccessFailedAsync(user);
+>             return Unauthorized(new { detail = "Invalid credentials." });
+>         }
+> 
+>         // Reset failed attempt counter tracking on successful authentication completion
+>         await userManager.ResetAccessFailedCountAsync(user);
+> 
+>         return Ok(new
+>         {
+>             userId = user.Id,
+>             email = user.Email,
+>             firstName = user.FirstName,
+>             lastName = user.LastName
+>         });
+>     }
+> }
+> ```
+> *Security Best Practice Applied:* In the registration route, we implement account enumeration protection. If a malicious client tests email addresses, the app returns a neutral message rather than explicitly indicating whether the account exists.
+
+> [!NOTE]
+> **Step 5: Run Database Migration**
+> 
+> Execute these migration commands inside your project root to provision the core relational security schemas:
+> ```bash
+> dotnet ef migrations add AddIdentitySupport --project TmsApi.Infrastructure/TmsApi.Infrastructure.csproj --startup-project TmsApi.Api/TmsApi.Api.csproj
+> 
+> dotnet ef database update --project TmsApi.Infrastructure/TmsApi.Infrastructure.csproj --startup-project TmsApi.Api/TmsApi.Api.csproj
+> ```
+> *Expected Verification Result:* Your target database catalog will generate seven standard relational architecture tables (`AspNetUsers`, `AspNetRoles`, `AspNetUserClaims`, etc.) matching the core identity provider layout specifications.
