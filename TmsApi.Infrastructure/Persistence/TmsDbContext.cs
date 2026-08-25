@@ -14,6 +14,8 @@ public class TmsDbContext : IdentityDbContext<TmsUser>
     public DbSet<Certificate> Certificates => Set<Certificate>();
     public DbSet<Assessment> Assessments => Set<Assessment>();
 
+    public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder); // Identity tables
