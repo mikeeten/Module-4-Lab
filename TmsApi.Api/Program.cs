@@ -364,7 +364,14 @@ app.UseMiddleware<V1DeprecationMiddleware>();
 using (var scope = app.Services.CreateScope())
 {
     var context = scope.ServiceProvider.GetRequiredService<TmsDbContext>();
-    context.Database.Migrate(); // Respect migration history
+    if (context.Database.IsRelational())
+    {
+        context.Database.Migrate(); // Respect migration history
+    }
+    else
+    {
+        context.Database.EnsureCreated();
+    }
 
     if (!context.Students.Any())
     {
@@ -519,3 +526,5 @@ if (app.Environment.IsDevelopment())
 
 CryptoDemoTest.Run();
 app.Run();
+
+public partial class Program { }
