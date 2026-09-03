@@ -40,10 +40,11 @@ using TmsApi.Infrastructure.ExternalServices;
 using TmsApi.Application.DTOs;
 using TmsApi.Infrastructure.Tests;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
 using System.Text;
-using TmsApi.Infrastructure.persistence;
+using TmsApi.Api.Authorization;
 
 
 
@@ -337,6 +338,14 @@ builder.Host.UseDefaultServiceProvider(options =>
     options.ValidateOnBuild = true;
 });
 
+// Program.cs
+builder.Services.AddAuthorizationBuilder()
+    .AddPolicy("CanEditCourse", policy =>
+        policy.Requirements.Add(new CourseInstructorRequirement()));
+
+builder.Services.AddSingleton<IAuthorizationHandler, CourseInstructorHandler>();
+
+
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
@@ -399,6 +408,7 @@ else
 
 app.UseExceptionHandler("/api/error");
 app.UseStatusCodePages();
+
 app.UseRouting();
 app.UseCors("TmsClient");   // must be before MapHub
 app.UseAuthentication(); // establish identity
