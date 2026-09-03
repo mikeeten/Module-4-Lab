@@ -7,7 +7,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.IdentityModel.Tokens;
 using TmsApi.Domain.Entities;
 
-namespace TmsApi.Infrastructure.persistence
+namespace TmsApi.Infrastructure.Persistence
 {
     public class TokenService
 {

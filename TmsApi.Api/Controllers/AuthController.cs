@@ -6,7 +6,6 @@ using System.Linq;
 using System.Threading.Tasks;
 using TmsApi.Domain.Entities;
 using TmsApi.Infrastructure.Persistence;
-using TmsApi.Infrastructure.persistence;
 
 namespace TmsApi.Api.Controllers
 {
