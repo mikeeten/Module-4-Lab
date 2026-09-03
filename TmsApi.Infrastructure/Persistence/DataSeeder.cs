@@ -33,13 +33,21 @@ private static readonly (string Code, string Title, int MaxCapacity)[] Courses =
 ("UX-101", "UX Research and Wireframing", 24),
 ("UX-201", "Design Systems and Tokens", 22),
 ];
-public static async Task SeedAsync(TmsDbContext context, CancellationToken ct = default)
-{
-await context.Database.MigrateAsync(ct);
-if (await context.Courses.AnyAsync(ct))
-{
-return;
-}
+    public static async Task SeedAsync(TmsDbContext context, CancellationToken ct = default)
+    {
+        if (context.Database.IsRelational())
+        {
+            await context.Database.MigrateAsync(ct);
+        }
+        else
+        {
+            await context.Database.EnsureCreatedAsync(ct);
+        }
+
+        if (await context.Courses.AnyAsync(ct))
+        {
+            return;
+        }
 foreach (var (code, title, maxCapacity) in Courses)
 {
 context.Courses.Add(new Course
