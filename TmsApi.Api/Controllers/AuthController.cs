@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using System;
 using System.Linq;
@@ -32,6 +33,7 @@ namespace TmsApi.Api.Controllers
 
         public record LoginRequest(string Email, string Password);
 
+        [EnableRateLimiting("AuthLimiter")]
         [HttpPost("login")]
         public async Task<IActionResult> Login([FromBody] LoginRequest request)
         {
