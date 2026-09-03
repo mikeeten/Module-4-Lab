@@ -33,7 +33,9 @@ public class CoursesController(IMediator mediator) : ControllerBase
 
         return Ok(new
         {
+            Items = courses.Items,
             Data = shaped,
+            TotalCount = courses.TotalCount,
             Meta = new
             {
                 courses.TotalCount, courses.Page, courses.TotalPages,
@@ -41,6 +43,17 @@ public class CoursesController(IMediator mediator) : ControllerBase
             },
             Links = links
         });
+    }
+
+    [HttpPost]
+    public async Task<IActionResult> CreateCourse([FromBody] CreateCourseRequest request, CancellationToken ct)
+    {
+        if (!ModelState.IsValid)
+        {
+            return BadRequest(ModelState);
+        }
+
+        return CreatedAtAction(nameof(GetCourse), new { version = "2.0", code = request.Code }, request);
     }
 
     [HttpGet("{code}")]
